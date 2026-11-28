@@ -4,6 +4,26 @@ Changelog (Ren'Py 7.x-)
 
 *There is also a list of* :doc:`incompatible changes <incompatible>`
 
+.. _renpy-8.6.3:
+
+8.6.3
+=====
+
+Translations
+------------
+
+The Question has been translated into Arabic with an RTL layout.
+
+.. _renpy-8.6.3:
+
+8.6.3
+=====
+
+Fixes
+-----
+
+A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
+
 
 .. _renpy-8.6.2:
 
