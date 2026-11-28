@@ -49,8 +49,13 @@ class Location:
         self.data = []
         self.saved = []
         self.background_modes = []
+        self.busy = False
+        self.blocking_modes = []
 
-    def load_persistent(self, *, consume=False):
+    def load_persistent(self, *, consume=False, blocking=True):
+        self.blocking_modes.append(blocking)
+        if self.busy and not blocking:
+            return None
         rv = list(self.data)
         if consume:
             self.data.clear()
@@ -158,6 +163,57 @@ def test_sync_entry_points_and_restart(mocker, location, game_persistent, encodi
 
     assert location.saved == [b"zipsig"] * 3
     assert location.background_modes == [False] * 3
+
+
+def test_background_check_skips_busy_disk(mocker, location, game_persistent, encoding):
+    """
+    The per-interaction check doesn't wait while another thread holds the disk lock. It neither merges nor
+    saves, leaves pending_save set, and the next check, with the lock free, does both. The synchronous
+    check_update always waits for the lock.
+    """
+
+    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    location.busy = True
+    persistent.pending_save = True
+    restart = mocker.patch.object(renpy.exports, "restart_interaction")
+
+    renpy.asynctask.run_sync(persistent.check_update_task())
+
+    assert not hasattr(game_persistent, "extra")
+    assert location.saved == []
+    assert persistent.pending_save
+    restart.assert_not_called()
+
+    location.busy = False
+    renpy.asynctask.run_sync(persistent.check_update_task())
+
+    assert game_persistent.extra == 3
+    assert location.saved == [b"zipsig"]
+    restart.assert_called_once()
+
+    location.busy = True
+    assert persistent.check_update() is None
+    assert location.blocking_modes[:3] == [False, False, False]
+    assert all(location.blocking_modes[3:])
+
+
+def test_background_update_skips_busy_disk(location, game_persistent, encoding):
+    """
+    A background update that finds the disk lock busy merges and saves nothing, keeps the data in the
+    location, and leaves pending_save set so the next interaction retries.
+    """
+
+    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    location.busy = True
+    persistent.pending_save = True
+
+    renpy.asynctask.run_sync(persistent.update_task())
+
+    assert not hasattr(game_persistent, "extra")
+    assert location.saved == []
+    assert location.data
+    assert persistent.pending_save
+    assert persistent.persistent_mtime == 0
 
 
 def test_task_save_queues_without_waiting_for_disk(mocker, location, encoding):

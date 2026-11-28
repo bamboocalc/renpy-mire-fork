@@ -264,6 +264,42 @@ def test_load_waits_for_scan_publication(bare_location, consume):
     assert location.persistent_data == (None if consume else "new data")
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_nonblocking_load_returns_none_while_lock_is_held(bare_location, multi):
+    """
+    With blocking=False, load_persistent returns None at once while another thread holds disk_lock, and
+    consumes nothing. Once the lock is free it returns the data as usual. A MultiLocation of one location
+    behaves the same way.
+    """
+
+    location = bare_location
+    if multi:
+        location.active = True
+        location = savelocation.MultiLocation.__new__(savelocation.MultiLocation)
+        location.locations = [bare_location]
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with savelocation.disk_lock:
+            held.set()
+            release.wait(2)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(2)
+        assert location.load_persistent(consume=True, blocking=False) is None
+    finally:
+        release.set()
+        holder.join(2)
+
+    assert bare_location.persistent_data == "old data"
+    assert location.load_persistent(consume=True, blocking=False) == [(1, "old data")]
+    assert bare_location.persistent_data is None
+
+
 def test_consume_is_once_and_lock_is_reentrant(bare_location):
     """
     Data loaded with consume=True is returned only once, and load_persistent works while the caller

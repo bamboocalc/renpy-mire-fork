@@ -423,10 +423,17 @@ def check_update():
 def check_update_task(*, background=True):
     """
     Cooperatively checks for new persistent data and restarts the interaction
-    after merging it.
+    after merging it. In the background, a check that would wait for the disk
+    lock is skipped, and the next interaction checks again.
     """
 
-    for mtime, _data in renpy.loadsave.location.load_persistent():
+    loaded = renpy.loadsave.location.load_persistent(blocking=not background)
+
+    # The scan thread holds the disk lock while it scans; waiting for it would stall a frame.
+    if loaded is None:
+        return
+
+    for mtime, _data in loaded:
         if mtime > persistent_mtime:
             break
     else:
@@ -461,7 +468,12 @@ def update_task(force_save=False, *, background=True):
 
     # A list of (mtime, other) pairs, where other is a persistent file
     # we might want to merge in.
-    pairs = renpy.loadsave.location.load_persistent(consume=True)
+    pairs = renpy.loadsave.location.load_persistent(consume=True, blocking=not background)
+
+    # The disk lock is busy; pending_save and the unconsumed data make the next interaction retry.
+    if pairs is None:
+        return
+
     pairs.sort(key=lambda a: a[0])
 
     # Deals with the case where we don't have any persistent data for
@@ -477,6 +489,7 @@ def update_task(force_save=False, *, background=True):
 
         merge(other)
 
+    # shortcut: this short wait can still meet a scan in progress; make it non-blocking if traces show it.
     with renpy.savelocation.disk_lock:
         persistent_mtime = max(persistent_mtime, mtime)
 

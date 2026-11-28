@@ -405,14 +405,20 @@ class FileLocation(object):
             self.sync()
             self.scan()
 
-    def load_persistent(self, *, consume=False):
+    def load_persistent(self, *, consume=False, blocking=True):
         """
         Returns a list of (mtime, persistent) tuples loaded from the
         persistent file. This should return quickly, with the actual
         load occurring in the scan thread.
+
+        If `blocking` is false and another thread holds the disk lock,
+        returns None rather than waiting for it.
         """
 
-        with disk_lock:
+        if not disk_lock.acquire(blocking):
+            return None
+
+        try:
             if not self.persistent_data:
                 return []
 
@@ -422,6 +428,8 @@ class FileLocation(object):
                 self.persistent_data = None
 
             return rv
+        finally:
+            disk_lock.release()
 
     def save_persistent(self, data, background=False):
         """
@@ -633,13 +641,20 @@ class MultiLocation(object):
             for l in self.active_locations():
                 l.copy(old, new)
 
-    def load_persistent(self, *, consume=False):
-        rv = []
+    def load_persistent(self, *, consume=False, blocking=True):
+        # Every location shares disk_lock, so one acquisition keeps a consuming load all-or-nothing.
+        if not disk_lock.acquire(blocking):
+            return None
 
-        for l in self.active_locations():
-            rv.extend(l.load_persistent(consume=consume))
+        try:
+            rv = []
 
-        return rv
+            for l in self.active_locations():
+                rv.extend(l.load_persistent(consume=consume))
+
+            return rv
+        finally:
+            disk_lock.release()
 
     def save_persistent(self, data, background=False):
         """

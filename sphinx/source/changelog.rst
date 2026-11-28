@@ -230,7 +230,8 @@ rendering:
   drawn.
 * On desktop platforms, movies are uploaded as YUV textures, and YUV conversion, when required, takes place off the
   main thread.
-* Persistent data is generated asynchronously, and written to disk in a background thread.
+* Persistent data is generated asynchronously, and written to disk in a background thread. The per-interaction check
+  for persistent data saved by another process no longer waits for a save scan in progress.
 * Parsed text substitutions are cached, making screens that redraw interpolated text faster.
 
 Shader combinations used by predicted displayables are now compiled during
