@@ -203,3 +203,27 @@ testsuite texture_cull_face:
         parameter cull_face = ["cw", "ccw"]
 
         assert eval texture_cull__pixel(cull_face) == (255, 0, 0, 255)
+
+init python:
+
+    def texture_free__paced():
+        """Frees four textures in order and returns the positions still queued, and still allocated, after each cleanup."""
+        loader = renpy.display.draw.texture_loader
+        loader.cleanup()
+        textures = [texture_reset__make((255, 0, 0, 255)) for _ in range(4)]
+        numbers = [t.number for t in textures]
+        for i in range(4):
+            textures[i] = None
+        size = next(s for n, _storage, s in loader.free_list if n == numbers[0])
+        rv = []
+        for limit in (1, size, 0):
+            loader.cleanup(limit)
+            queued = [n for n, _storage, _size in loader.free_list]
+            rv.append(([i for i, n in enumerate(numbers) if n in queued], [i for i, n in enumerate(numbers) if n in loader.allocated]))
+        return rv
+
+testsuite texture_free_chunk:
+
+    testcase limit_deletes_oldest_first:
+        description "A positive limit deletes freed textures oldest first until it is reached, at least one per call, and keeps the rest queued."
+        assert eval texture_free__paced() == [([1, 2, 3], [1, 2, 3]), ([2, 3], [2, 3]), ([], [])]

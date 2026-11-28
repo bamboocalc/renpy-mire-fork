@@ -111,6 +111,9 @@ gltf_shadow_cache_size_mb = 64
 # Maximum bytes per cooperative upload step; zero uploads a whole texture.
 texture_upload_chunk_size = 0
 
+# Minimum bytes of freed textures deleted per frame; zero deletes them all at the end of the frame.
+texture_free_chunk_size = 0
+
 # Use pixel unpack buffers for software surface uploads on desktop OpenGL.
 texture_upload_use_pbo = True
 

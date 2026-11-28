@@ -355,7 +355,9 @@ uploaded, and :func:`RawTexture` images skip a copy into a bordered surface.
 Converting decoded images to RGBA and copying imported meshes no longer hold
 the Python global interpreter lock. When prediction queues a texture while the
 screen is idle, Ren'Py draws a frame to upload it instead of waiting for its
-next periodic redraw.
+next periodic redraw. The optional :var:`config.texture_free_chunk_size`
+spreads the deletion of a departing scene's textures over several frames, for
+drivers that stutter when a large amount of texture memory is freed at once.
 
 GLTF models expose their shader combinations to idle shader prediction.
 The optional :var:`config.gltf_model_cache_size_mb` budget retains recently

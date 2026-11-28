@@ -1504,7 +1504,8 @@ cdef class GL2Draw:
 
         if flip:
             self.flip()
-            self.texture_loader.cleanup()
+            # shortcut: textures left queued wait for the next drawn frame; request one if idle memory matters.
+            self.texture_loader.cleanup(renpy.config.texture_free_chunk_size)
 
     def load_all_textures(self, what, MatrixStack reverse):
         """

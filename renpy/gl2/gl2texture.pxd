@@ -33,7 +33,7 @@ cdef class TextureLoader:
     # All the texture number currently allocated by this loader.
     cdef readonly set allocated
 
-    # A list of (number, storage) pairs for textures that need to be freed.
+    # A list of (number, storage, size) tuples for textures that need to be freed, oldest first.
     cdef readonly list free_list
 
     # Increases each time the OpenGL context is replaced. A texture

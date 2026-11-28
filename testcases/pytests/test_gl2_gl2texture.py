@@ -58,8 +58,21 @@ def test_freed_texture_is_queued_for_deletion(loader):
     texture = make_loaded_texture(loader, 7)
     del texture
 
-    assert [number for number, _storage in loader.free_list] == [7]
+    assert [number for number, _storage, _size in loader.free_list] == [7]
     assert loader.total_texture_size == -10 * 10 * 4
+
+
+def test_freed_texture_records_its_size(loader):
+    """Each queued texture carries the size it stopped counting toward, so cleanup can delete a bounded amount."""
+
+    plain = make_loaded_texture(loader, 7)
+    mipmapped = make_loaded_texture(loader, 8)
+    mipmapped.properties = {"mipmap": True}
+    del plain, mipmapped
+
+    assert [(number, size) for number, _storage, size in loader.free_list] == [
+        (7, 10 * 10 * 4), (8, int(10 * 10 * 4 * 1.34))]
+    assert loader.total_texture_size == -sum(size for _number, _storage, size in loader.free_list)
 
 
 def test_texture_from_old_context_is_never_deleted(loader):
@@ -81,7 +94,7 @@ def test_texture_from_old_context_is_never_deleted(loader):
 
     del new
 
-    assert [number for number, _storage in loader.free_list] == [7]
+    assert [number for number, _storage, _size in loader.free_list] == [7]
 
 
 def test_cleanup_without_context_keeps_queue(loader):
@@ -96,7 +109,7 @@ def test_cleanup_without_context_keeps_queue(loader):
 
     loader.cleanup()
 
-    assert [number for number, _storage in loader.free_list] == [7]
+    assert [number for number, _storage, _size in loader.free_list] == [7]
     assert loader.allocated == {7}
 
     loader.new_context()

@@ -302,7 +302,7 @@ cdef class TextureLoader:
         and gives it up to the caller. Returns 0 if there isn't one.
         """
 
-        for i, (number, freed) in enumerate(self.free_list):
+        for i, (number, freed, _size) in enumerate(self.free_list):
             if freed == storage:
                 del self.free_list[i]
                 self.allocated.discard(number)
@@ -320,9 +320,13 @@ cdef class TextureLoader:
         return rv
 
 
-    def cleanup(self):
+    def cleanup(self, limit=0):
         """
         This is called once per frame, to free textures that are no longer used.
+
+        If `limit` is positive, textures are deleted oldest first until at
+        least `limit` bytes are freed, and the rest stay queued for a later
+        call. Zero deletes every queued texture.
 
         With no OpenGL context current, the deletions couldn't take effect, so
         the textures stay queued: they're deleted once the context is current
@@ -334,7 +338,13 @@ cdef class TextureLoader:
         if self.free_list and SDL_GL_GetCurrentContext() == NULL:
             return
 
-        for texture_number, _storage in self.free_list:
+        freed = 0
+        count = 0
+
+        for texture_number, _storage, texture_size in self.free_list:
+            if limit > 0 and freed >= limit:
+                break
+
             texnums[0] = texture_number
             glDeleteTextures(1, texnums)
 
@@ -342,8 +352,10 @@ cdef class TextureLoader:
                 print("Leaking texture:", texture_number)
 
             self.allocated.discard(texture_number)
+            freed += texture_size
+            count += 1
 
-        self.free_list = [ ]
+        del self.free_list[:count]
 
 
     def ready_one_texture(self):
@@ -1163,21 +1175,21 @@ cdef class GLTexture(GL2Model):
         try:
             # A texture from before a context reset has no number or size left to release.
             if (self.loaded or self.uploading) and self.generation == self.loader.generation:
-                self.loader.free_list.append((self.number, self.storage))
-
                 if "compressed_size" in self.properties:
-                    self.loader.total_texture_size -= self.properties["compressed_size"]
+                    texture_size = self.properties["compressed_size"]
                 elif "allocated_size" in self.properties:
-                    self.loader.total_texture_size -= self.properties["allocated_size"]
+                    texture_size = self.properties["allocated_size"]
                 elif self.properties.get("movie_yuv", False):
                     texture_size = self.width * self.height * self.properties["movie_yuv_components"]
                     if self.has_mipmaps():
                         texture_size = int(texture_size * 1.34)
-                    self.loader.total_texture_size -= texture_size
                 elif self.has_mipmaps():
-                    self.loader.total_texture_size -= int(self.width * self.height * 4 * 1.34)
+                    texture_size = int(self.width * self.height * 4 * 1.34)
                 else:
-                    self.loader.total_texture_size -= int(self.width * self.height * 4)
+                    texture_size = int(self.width * self.height * 4)
+
+                self.loader.free_list.append((self.number, self.storage, texture_size))
+                self.loader.total_texture_size -= texture_size
         except (TypeError, AttributeError):
             pass # Let's not error on shutdown.
 

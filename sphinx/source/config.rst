@@ -1833,6 +1833,19 @@ Showing Images
     its remaining steps finish before it is sampled; incomplete textures are
     never displayed. Configure this during init.
 
+.. var:: config.texture_free_chunk_size = 0
+
+    The number of bytes of unused textures the GPU renderer deletes per
+    frame. Zero deletes every unused texture at the end of the frame in which
+    it was freed. For example, ``64 * 1024 * 1024`` deletes about 64 megabytes
+    per frame, and leaves the rest for later frames. A frame always deletes at
+    least one queued texture.
+
+    Some drivers spend milliseconds of CPU time per hundred megabytes returned
+    to the system, so freeing a large scene's textures at once can cause a
+    visible stutter. While the screen isn't being redrawn, queued textures
+    keep their memory.
+
 .. var:: config.texture_upload_use_pbo = True
 
     Desktop OpenGL renderers use pixel unpack buffers for software surface
