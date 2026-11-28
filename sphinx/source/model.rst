@@ -614,6 +614,12 @@ function.
     transparency may lead to unexpected problems. (As an alternative,
     consider the ``zorder`` and ``behind`` clauses of the ``show`` statement.)
 
+``gl_depth_test``
+    If False, draws this displayable and its children without testing or
+    writing depth, even inside a displayable with ``gl_depth True``. Draw
+    order determines their appearance. Other children retain depth testing.
+    This is useful for 2D effects over a depth-tested scene. Defaults to True.
+
 ``gl_pixel_perfect``
     When True, Ren'Py will move the mesh such that the first vertex is aligned with
     a pixel on the screen. This is mostly used in conjunction with text,

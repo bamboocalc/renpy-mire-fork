@@ -2396,11 +2396,16 @@ cdef class GL2DrawingContext:
         if shadow_viewport is not None:
             glGetIntegerv(GL_VIEWPORT, previous_viewport)
             glViewport(shadow_viewport[0], shadow_viewport[1], shadow_viewport[2], shadow_viewport[3])
+        depth_test = self.has_depth and not self.properties.get("depth_test", True)
+        if depth_test:
+            glDisable(GL_DEPTH_TEST)
         try:
             program.draw(self, model, mesh)
             if profiler is not None:
                 profiler.record(category, time.perf_counter() - started, draws=1, triangles=mesh.triangles)
         finally:
+            if depth_test:
+                glEnable(GL_DEPTH_TEST)
             if shadow_viewport is not None:
                 glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3])
 

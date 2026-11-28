@@ -318,6 +318,11 @@ shared ``gl_depth True`` camera share the transparent pass. See :doc:`model`
 for a shader example and the limits of sorting transparent meshes.
 
 GLTF models can opt into camera visibility culling with ``frustum_cull=True``.
+
+2D effects can use ``gl_depth_test False`` to follow draw order without testing
+or writing depth inside a depth-tested camera. Other geometry retains depth
+testing.
+
 The optional :var:`config.texture_upload_chunk_size` divides predicted opaque
 and premultiplied texture uploads into cooperative steps. Both options retain
 the previous behavior by default. Engine diagnostics and a source-tree texture
