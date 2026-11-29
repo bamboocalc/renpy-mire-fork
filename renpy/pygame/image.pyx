@@ -33,6 +33,9 @@ import os
 cdef extern from "pygame/write_png.h":
     int Pygame_SDL3_SavePNG_IO(SDL_IOStream *, SDL_Surface *, int) nogil
 
+cdef extern from "pygame/qoi_decode.h":
+    SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *) nogil
+
 
 def init() -> None:
     pass
@@ -103,6 +106,11 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
         if sized_svg:
             with nogil:
                 img = IMG_LoadSizedSVG_IO(iostream, width, height)
+
+        elif ext == b"QOI" and IMG_isQOI(iostream):
+            # Same pixels as SDL_image's QOI loader, decoded faster.
+            with nogil:
+                img = Pygame_SDL3_LoadQOI_IO(iostream)
 
         elif ext:
             with nogil:

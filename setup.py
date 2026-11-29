@@ -57,7 +57,7 @@ def _build():
     cython("renpy.pygame.locals", packages="sdl3")
     cython(
         "renpy.pygame.image",
-        ["src/pygame/write_png.c"],
+        ["src/pygame/write_png.c", "src/pygame/qoi_decode.c"],
         packages="sdl3-image libpng sdl3",
     )
     cython("renpy.pygame.controller", packages="sdl3")
