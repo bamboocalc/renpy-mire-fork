@@ -106,6 +106,28 @@ init python:
         renpy.pause(predict=True)
         return texture.loaded
 
+    def texture_upload__priority_in_progress():
+        """A started chunked upload finishes before a smaller newly-queued texture takes over."""
+        import renpy.pygame as pygame
+        loader = renpy.display.draw.texture_loader
+        # Drain any unrelated queued uploads first so the next step starts `large`.
+        while loader.ready_one_texture():
+            pass
+        large = texture_upload__make()
+        assert loader.ready_one_texture()
+        assert not large.loaded
+        small_surface = pygame.Surface((16, 16), pygame.SRCALPHA, 32)
+        small_surface.fill((0, 255, 0, 255))
+        small = renpy.display.draw.load_texture(small_surface, properties={"premultiplied": True, "mipmap": False})
+        finished = []
+        while not (large.loaded and small.loaded):
+            assert loader.ready_one_texture()
+            if large.loaded and "large" not in finished:
+                finished.append("large")
+            if small.loaded and "small" not in finished:
+                finished.append("small")
+        return finished
+
 label texture_upload_prediction_fixture:
     $ _upload_prediction_done = False
     $ _upload_prediction_done = texture_upload__prediction_pause()
@@ -159,6 +181,9 @@ testsuite texture_upload:
         run Jump("texture_upload_prediction_fixture")
         pause 0.01 until eval _upload_prediction_done timeout 10.0
         assert eval _upload_prediction_done
+
+    testcase in_progress_chunk_finishes_before_smaller_pending:
+        assert eval texture_upload__priority_in_progress() == ["large", "small"]
 
 
 init python:

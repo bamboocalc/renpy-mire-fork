@@ -137,3 +137,36 @@ def test_reset_dequeues_textures(loader, reset):
 
     assert loader.ready_one_texture() is False
     assert not texture.loaded
+
+
+def test_ready_one_texture_orders_smallest_transfer_first(loader, mocker):
+    """Upload steps pick the cheapest GPU transfer first across compressed, plain, and mipmapped textures."""
+
+    order = []
+
+    def make_pending(name, width, height, mipmap=False, compressed_bytes=None):
+        tex = Texture((width, height), loader)
+        if compressed_bytes is not None:
+            image = renpy.display.im.CompressedImage(
+                width, height, 145, b"\0" * compressed_bytes, ((0, compressed_bytes),), False)
+            tex.from_compressed(image, {"mipmap": False})
+        else:
+            tex.from_surface(renpy.display.pgrender.surface((width, height), True), {"mipmap": mipmap})
+
+        def fake_load(partial=False):
+            order.append(name)
+            tex.loaded = True
+
+        mocker.patch.object(tex, "load", side_effect=fake_load)
+        return tex
+
+    large = make_pending("large", 512, 512, mipmap=True)
+    compressed = make_pending("compressed", 256, 256, compressed_bytes=65536)
+    small = make_pending("small", 64, 64)
+    medium = make_pending("medium", 256, 256)
+
+    while loader.ready_one_texture():
+        pass
+
+    assert order == ["small", "compressed", "medium", "large"]
+    assert all(t.loaded for t in (large, compressed, small, medium))

@@ -429,7 +429,7 @@ def peeled_scene(scene, meshes, layers, refractive):
     if len(cameras) > 1:
         raise ValueError("Depth peeling requires one shared camera view and projection.")
     standard = {"renpy.gltf.unlit", "renpy.gltf.pbr", "renpy.gltf.specular", "renpy.gltf.clearcoat",
-        "renpy.gltf.sheen", "renpy.geometry", "renpy.texture", "renpy.alpha", "renpy.matrixcolor"}
+        "renpy.gltf.sheen", "renpy.gltf.reveal", "renpy.geometry", "renpy.texture", "renpy.alpha", "renpy.matrixcolor"}
     if any(record[5].get("transparent", False) and set(record[0].shaders or ()) - standard for record in meshes):
         raise ValueError("Depth peeling supports the built-in glTF material shaders and standard color/alpha transforms.")
 

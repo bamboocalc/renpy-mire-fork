@@ -599,6 +599,50 @@ def test_prediction_waits_for_pending_gpu_uploads(cache, draw):
     assert cache.done()
 
 
+def test_texture_ready_tracks_gpu_upload_and_fallbacks(cache, draw):
+    """Progressive callers wait only for cached textures still uploading, never for uncacheable or dropped images."""
+
+    loader = TextureLoader(None)
+    image = im.Null((1, 2, 3, 255))
+    assert not cache.texture_ready(image)
+
+    # An un-uploaded GLTexture in cache is decoded on CPU but not yet GPU-ready.
+    tex = Texture((4, 4), loader)
+    tex.from_surface(renpy.pygame.Surface((4, 4)), {"mipmap": False})
+    draw.load_texture.side_effect = lambda *args, **kwargs: tex
+    cache.get(image, predict=True, texture=True)
+    assert not cache.texture_ready(image)
+
+    tex.loaded = True
+    assert cache.texture_ready(image)
+
+    # A tiled Render texture is ready only after every tile finishes uploading.
+    first, second = Texture((2, 2), loader), Texture((2, 2), loader)
+    first.loaded = True
+    tiled = Render(4, 2)
+    tiled.blit(first, (0, 0))
+    tiled.blit(second, (2, 0))
+    tiled_image = im.Null((4, 5, 6, 255))
+    draw.load_texture.side_effect = lambda *args, **kwargs: tiled
+    cache.get(tiled_image, predict=True, texture=True)
+    assert not cache.texture_ready(tiled_image)
+    second.loaded = True
+    assert cache.texture_ready(tiled_image)
+
+    # Uncacheable, blacklisted, and overfull-dropped images fall back to demand load instead of stalling forever.
+    assert cache.texture_ready(im.Null(cache=False))
+    failed = im.Null((7, 8, 9, 255))
+    cache.preload_blacklist.add(failed)
+    assert cache.texture_ready(failed)
+
+    dropped = im.Null((10, 11, 12, 255))
+    cache.cache_limit = 1
+    cache.get(im.Null((13, 14, 15, 255)), texture=True)
+    cache.preload_image(dropped)
+    cache._preload_thread_pass_serial()
+    assert cache.texture_ready(dropped)
+
+
 def test_decode_pool_auto_size_without_cpu_count(mocker, cache):
     """
     With preload_threads set to 0 (auto), get_decode_pool must not raise when os.cpu_count() returns None, which the

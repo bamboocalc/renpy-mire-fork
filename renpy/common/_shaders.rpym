@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -62,6 +62,37 @@ init python:
         fragment_color = texture(tex0, v_tex_coord, u_lod_bias);
     """)
 
+    renpy.register_shader("renpy.gltf.reveal", glsl=300,
+        vertex_functions="#define GLTF_REVEAL 1\n",
+        fragment_functions="""
+            #define GLTF_REVEAL 1
+            vec2 gltf_reveal_state(float progress, float axis_h, vec2 frag_xy) {
+                if (progress <= 0.0) return vec2(0.0, 0.0);
+                if (progress >= 1.0) return vec2(1.0, 0.0);
+                float h = clamp(axis_h, 0.0, 1.0);
+                vec2 cell = floor(frag_xy * 0.5);
+                float grain = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+                float grain_amp = 0.08;
+                float band = 0.24;
+                float edge = progress * (1.0 + band + grain_amp) - grain_amp * 0.5 - h + grain * grain_amp;
+                float mask = smoothstep(0.0, band, edge);
+                float rim = mask * (1.0 - mask) * 4.0;
+                return vec2(mask, rim);
+            }
+        """)
+
+    _gltf_reveal_variables = """
+        uniform float u_gltf_texture_reveal;
+        uniform vec4 u_gltf_reveal_plane;
+        in vec4 a_position;
+        out float v__reveal_h;
+    """
+    _gltf_reveal_vertex = """
+        #ifdef GLTF_REVEAL
+        v__reveal_h = dot(u_gltf_reveal_plane.xyz, a_position.xyz) + u_gltf_reveal_plane.w;
+        #endif
+    """
+
     renpy.register_shader("renpy.gltf.unlit", glsl=300, variables="""
         uniform sampler2D u_tex_base_color;
         uniform vec4 u_color_base;
@@ -76,19 +107,38 @@ init python:
         in vec4 a_color;
         out vec2 v__uv;
         out vec4 v__color;
-    """, vertex_200="""
+    """ + _gltf_reveal_variables, default_u_gltf_texture_reveal=1.0, default_u_gltf_reveal_plane=(0.0, 0.0, 0.0, 0.5), vertex_200="""
         vec3 uv = vec3(mix(a_tex_coord, a_tex_coord1, u_material_base_color_texcoord), 1.0);
         v__uv = vec2(dot(u_material_base_color_uv0, uv), dot(u_material_base_color_uv1, uv));
         v__color = clamp(a_color, 0.0, 1.0);
-    """, fragment_200="""
+    """ + _gltf_reveal_vertex, fragment_200="""
         vec4 base = texture(u_tex_base_color, v__uv) * u_color_base * v__color;
+        #ifdef GLTF_REVEAL
+        vec2 l__reveal = gltf_reveal_state(u_gltf_texture_reveal, v__reveal_h, gl_FragCoord.xy);
+        #endif
         if (u_material_gltf_alphamode < 0.5) {
             base.a = 1.0;
+            #ifdef GLTF_REVEAL
+            base.rgb = mix(vec3(0.32), base.rgb, l__reveal.x) + vec3(0.28, 0.31, 0.35) * l__reveal.y;
+            #endif
         } else if (u_material_gltf_alphamode < 1.5) {
             if (base.a < u_material_gltf_alphacutoff) {
                 discard;
             }
+            #ifdef GLTF_REVEAL
+            if (u_gltf_texture_reveal < 1.0) {
+                if (l__reveal.x < 0.5) {
+                    discard;
+                }
+                base.rgb += vec3(0.28, 0.31, 0.35) * l__reveal.y;
+            }
+            #endif
             base.a = 1.0;
+        } else {
+            #ifdef GLTF_REVEAL
+            base.a *= l__reveal.x;
+            base.rgb += vec3(0.28, 0.31, 0.35) * l__reveal.y;
+            #endif
         }
         vec3 linear_rgb = max(base.rgb, vec3(0.0));
         vec3 srgb = mix(12.92 * linear_rgb,
@@ -292,7 +342,7 @@ init python:
         out vec3 v__tangent;
         out vec3 v__bitangent;
         out vec4 v__eye;
-    """ + _gltf_specular_variables + _gltf_clearcoat_variables + _gltf_sheen_variables + _gltf_cascade_variables + _gltf_glass_shadow_variables, vertex_200="""
+    """ + _gltf_specular_variables + _gltf_clearcoat_variables + _gltf_sheen_variables + _gltf_cascade_variables + _gltf_glass_shadow_variables + _gltf_reveal_variables, default_u_gltf_texture_reveal=1.0, default_u_gltf_reveal_plane=(0.0, 0.0, 0.0, 0.5), vertex_200="""
         v__uv0 = a_tex_coord;
         v__uv1 = a_tex_coord1;
         v__color = clamp(a_color, 0.0, 1.0);
@@ -303,7 +353,7 @@ init python:
         // Ren'Py includes the camera's default center and Z offset in its projection.
         v__eye = u_view_OP_inverse * (u_projection_OP_inverse * vec4(0.0, 0.0, 1.0, 0.0));
         if (u_gltf_orthographic_camera > 0.5) v__eye = u_view_OP_inverse * vec4(0.0, 0.0, 1.0, 0.0);
-    """, fragment_functions=_gltf_brdf_functions + """
+    """ + _gltf_reveal_vertex, fragment_functions=_gltf_brdf_functions + """
         vec3 l__orthogonal_tangent(vec3 n, vec3 t) {
             t -= n * dot(n, t);
             // A tangent parallel to the normal has no direction; any perpendicular axis avoids normalize(0).
@@ -485,14 +535,31 @@ init python:
     """, fragment_200="""
         vec4 base = texture(u_tex_base_color, l__uv(u_material_base_color_texcoord,
             u_material_base_color_uv0, u_material_base_color_uv1)) * u_color_base * v__color;
+        #ifdef GLTF_REVEAL
+        vec2 l__reveal = gltf_reveal_state(u_gltf_texture_reveal, v__reveal_h, gl_FragCoord.xy);
+        bool l__reveal_opaque = u_material_gltf_alphamode < 0.5 && u_material_transmission_factor <= 0.0;
+        #endif
         if (u_material_gltf_alphamode < 0.5) {
             base.a = 1.0;
+            #ifdef GLTF_REVEAL
+            if (!l__reveal_opaque) base.a = l__reveal.x;
+            #endif
         } else if (u_material_gltf_alphamode < 1.5) {
             if (base.a < u_material_gltf_alphacutoff) discard;
+            #ifdef GLTF_REVEAL
+            if (u_gltf_texture_reveal < 1.0 && l__reveal.x < 0.5) discard;
+            #endif
             base.a = 1.0;
+        } else {
+            #ifdef GLTF_REVEAL
+            base.a *= l__reveal.x;
+            #endif
         }
         #if !defined(GLTF_PEEL_DEPTH) || defined(GLTF_PEEL_FULL_COVERAGE)
         base.rgb = clamp(base.rgb, 0.0, 1.0);
+        #ifdef GLTF_REVEAL
+        if (l__reveal_opaque) base.rgb = mix(vec3(0.32), base.rgb, l__reveal.x);
+        #endif
         vec3 color = base.rgb;
         if (u_material_unlit < 0.5) {
             vec3 V = normalize((v__eye.xyz - v__position * v__eye.w) * (v__eye.w < 0.0 ? -1.0 : 1.0));
@@ -521,11 +588,20 @@ init python:
                 normal.xy *= u_material_normal_scale;
                 N = normalize(mat3(T, B, N) * normal);
             }
+            #ifdef GLTF_REVEAL
+            if (l__reveal_opaque && l__reveal.x < 1.0) N = normalize(mix(geometric_normal, N, l__reveal.x));
+            #endif
             N *= side;
             vec2 mr = texture(u_tex_metalness, l__uv(u_material_metalness_texcoord,
                 u_material_metalness_uv0, u_material_metalness_uv1)).gb;
             float metallic = clamp(mr.y * u_material_metallicfactor, 0.0, 1.0);
             float roughness = clamp(mr.x * u_material_roughnessfactor, 0.0, 1.0);
+            #ifdef GLTF_REVEAL
+            if (l__reveal_opaque) {
+                metallic *= l__reveal.x;
+                roughness = mix(0.78, roughness, l__reveal.x);
+            }
+            #endif
             // Regularize the direct-light singularity without blurring perfect-mirror environment reflections.
             float a = max(roughness * roughness, 0.045 * 0.045);
             bool infinite_ior = u_material_ior == 0.0;
@@ -542,6 +618,12 @@ init python:
                 vec3 specular_color = u_material_specular_color_factor * texture(u_tex_specular_color,
                     l__uv(u_material_specular_color_texcoord, u_material_specular_color_uv0, u_material_specular_color_uv1)).rgb;
                 dielectric_reflectance = min(vec3(dielectric_f0) * specular_color, vec3(1.0)) * specular_weight;
+                #ifdef GLTF_REVEAL
+                if (l__reveal_opaque) {
+                    specular_weight = mix(1.0, specular_weight, l__reveal.x);
+                    dielectric_reflectance = mix(vec3(dielectric_f0), dielectric_reflectance, l__reveal.x);
+                }
+                #endif
                 f0 = mix(dielectric_reflectance, base.rgb, metallic);
                 f90 = mix(specular_weight, 1.0, metallic);
             #endif
@@ -578,6 +660,9 @@ init python:
                 vec3 sheen_color = clamp(u_material_sheen_color_factor * texture(u_tex_sheen_color,
                     l__uv(u_material_sheen_color_texcoord, u_material_sheen_color_uv0, u_material_sheen_color_uv1)).rgb,
                     vec3(0.0), vec3(1.0));
+                #ifdef GLTF_REVEAL
+                if (l__reveal_opaque) sheen_color *= l__reveal.x;
+                #endif
                 float sheen_roughness = clamp(u_material_sheen_roughness_factor * texture(u_tex_sheen_roughness,
                     l__uv(u_material_sheen_roughness_texcoord, u_material_sheen_roughness_uv0,
                         u_material_sheen_roughness_uv1)).a, 0.0, 1.0);
@@ -663,6 +748,9 @@ init python:
                 indirect += l__environment(N, 6.0) * base.rgb * (1.0 - metallic) * (1.0 - transmission) * diffuse_environment_weight;
                 float occlusion = texture(u_tex_lightmap, l__uv(u_material_lightmap_texcoord,
                     u_material_lightmap_uv0, u_material_lightmap_uv1)).r;
+                #ifdef GLTF_REVEAL
+                if (l__reveal_opaque) occlusion = mix(1.0, occlusion, l__reveal.x);
+                #endif
                 indirect *= mix(1.0, occlusion, clamp(u_material_occlusion_strength, 0.0, 1.0));
                 color += indirect * u_gltf_environment_intensity;
                 #ifdef GLTF_CLEARCOAT
@@ -711,13 +799,23 @@ init python:
             #ifdef GLTF_SHEEN
                 color = color * sheen_base_scale + sheen_lighting;
             #endif
-            color += texture(u_tex_emissive, l__uv(u_material_emissive_texcoord,
+            vec3 emissive = texture(u_tex_emissive, l__uv(u_material_emissive_texcoord,
                 u_material_emissive_uv0, u_material_emissive_uv1)).rgb
                 * u_material_emissivefactor * u_material_emissive_strength;
+            #ifdef GLTF_REVEAL
+            if (l__reveal_opaque) emissive *= l__reveal.x;
+            #endif
+            color += emissive;
             #ifdef GLTF_CLEARCOAT
+                #ifdef GLTF_REVEAL
+                if (l__reveal_opaque) coat_weight *= l__reveal.x;
+                #endif
                 color = mix(color, coat_lighting, coat_weight);
             #endif
         }
+        #ifdef GLTF_REVEAL
+        color += vec3(0.35, 0.40, 0.48) * l__reveal.y;
+        #endif
         fragment_color = vec4(clamp(color, vec3(0.0), vec3(65504.0)) * base.a, base.a);
         #else
         fragment_color = vec4(1.0, 1.0, 1.0, base.a);

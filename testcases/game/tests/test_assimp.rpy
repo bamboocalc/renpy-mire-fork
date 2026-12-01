@@ -1930,3 +1930,87 @@ testsuite assimp_scene:
         assert eval assimp_alpha__close(_scene_pixel, assimp_pbr__expected((1, 0, 0)) if variant == "_hdr" else (255, 0, 0, 255))
         run Function(renpy.unlink_save, "assimp-scene-timed-test")
         run MainMenu(confirm=False)
+
+
+init python:
+
+    def assimp_progressive__png(color, tag):
+        """Encode a unique solid-color PNG Data image so progressive cache state starts cold without flushing globals."""
+        import io
+        import renpy.pygame as pygame
+        surf = pygame.Surface((4, 4), pygame.SRCALPHA, 32)
+        surf.fill(color)
+        buf = io.BytesIO()
+        renpy.pygame.image.save(surf, buf, f"progressive-{tag}.png")
+        return im.Data(buf.getvalue(), f"progressive-{tag}.png")
+
+    def assimp_progressive__sample(displayable, st=0.0):
+        surface = renpy.render_to_surface(displayable, 400, 300, st=st)
+        w, h = surface.get_size()
+        return tuple(surface.get_at((w // 2, h // 2)))
+
+    def assimp_progressive__run(shader, mode, peeling=False):
+        """Verify real GLSL reveal rendering: cold clay/hidden, GPU upload, dissolve parity, and warm instant display."""
+        color = (255, 0, 0, 255) if mode != "blend" else (255, 0, 0, 128)
+        tex = assimp_progressive__png(color, f"{shader}-{mode}-{peeling}")
+        filename = f"models/alpha-{mode}.gltf"
+        extra = {}
+        if shader == "renpy.gltf.pbr":
+            extra["u_material_metallicfactor"] = 0.0
+
+        def wrap(model):
+            cam = assimp_alpha__camera(Transform(model, xpos=200, ypos=150))
+            if shader == "renpy.gltf.pbr":
+                return GLTFScene(cam, light_direction=(0, 0, 1), light_color=(3.14159265359, 3.14159265359, 3.14159265359),
+                    import_lights=False, shadows=False, transparency_layers=2 if peeling else 0)
+            return cam
+
+        progressive = GLTFModel(filename, shader=shader, zoom=100, u_tex_base_color=tex,
+            progressive_textures=True, texture_reveal_duration=0.5, **extra)
+        scene = wrap(progressive)
+
+        # Cold frame: opaque shows neutral clay grey (not red); masked and blended stay hidden.
+        cold = assimp_progressive__sample(scene, st=0.0)
+
+        # Synchronously finish the background decode and GPU upload for this model's textures.
+        data = progressive.load()
+        for t in progressive._prepared(data)[3]:
+            im.cache.preload_texture(t)
+        while renpy.display.draw.ready_one_texture():
+            pass
+
+        # Start reveal at st=0.2, sample halfway and after completion, then compare against a blocking reference.
+        start = assimp_progressive__sample(scene, st=0.2)
+        mid = assimp_progressive__sample(scene, st=0.45)
+        done = assimp_progressive__sample(scene, st=0.8)
+
+        # A fresh progressive model sharing the now-cached texture renders textured immediately on frame 1.
+        warm_model = GLTFModel(filename, shader=shader, zoom=100, u_tex_base_color=tex,
+            progressive_textures=True, texture_reveal_duration=0.5, **extra)
+        warm = assimp_progressive__sample(wrap(warm_model), st=0.0)
+
+        blocking = GLTFModel(filename, shader=shader, zoom=100, u_tex_base_color=tex, **extra)
+        ref = assimp_progressive__sample(wrap(blocking), st=0.0)
+        return cold, start, mid, done, warm, ref
+
+testsuite assimp_progressive:
+
+    testcase reveal_matches_blocking_and_hides_alpha:
+        parameter shader = ["renpy.gltf.unlit", "renpy.gltf.pbr"]
+        parameter mode = ["opaque", "mask", "blend"]
+        description "Progressive glTF shaders compile and render clay for pending opaque geometry, hide pending masked/blended geometry, dissolve smoothly, and match blocking output once complete."
+
+        $ _prog_cold, _prog_start, _prog_mid, _prog_done, _prog_warm, _prog_ref = assimp_progressive__run(shader, mode)
+        assert eval ((_prog_cold[3] == 255 and abs(_prog_cold[0] - _prog_cold[1]) <= 2 and _prog_cold[0] > 40) if mode == "opaque" else (_prog_cold[3] == 0))
+        assert eval assimp_alpha__close(_prog_done, _prog_ref)
+        assert eval assimp_alpha__close(_prog_warm, _prog_ref)
+        assert eval (_prog_done[0] > _prog_done[1] + 50)
+        assert eval (_prog_mid != _prog_start or mode == "mask")
+
+    testcase peeled_progressive_pbr:
+        description "Depth peeling accepts renpy.gltf.reveal on progressive PBR transparent meshes."
+
+        $ _prog_cold, _prog_start, _prog_mid, _prog_done, _prog_warm, _prog_ref = assimp_progressive__run("renpy.gltf.pbr", "blend", peeling=True)
+        assert eval _prog_cold[3] == 0
+        assert eval assimp_alpha__close(_prog_done, _prog_ref)
+        assert eval assimp_alpha__close(_prog_warm, _prog_ref)

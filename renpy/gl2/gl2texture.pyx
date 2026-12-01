@@ -34,6 +34,7 @@ from libc.string cimport memcpy
 from cpython.pycapsule cimport PyCapsule_GetPointer, PyCapsule_IsValid
 
 import sys
+import threading
 import time
 import collections
 import weakref
@@ -80,13 +81,52 @@ cdef GLenum TEXTURE_SWIZZLE_A = 0x8E45
 
 ################################################################################
 
+
+class _TextureUploadQueue:
+    """Weak pending-upload set that finishes in-progress chunks first, then smallest textures."""
+
+    def __init__(self):
+        self.pending = weakref.WeakSet()
+        self.lock = threading.Lock()
+
+    def add(self, tex):
+        with self.lock:
+            self.pending.add(tex)
+
+    def discard(self, tex):
+        with self.lock:
+            self.pending.discard(tex)
+
+    def __len__(self):
+        with self.lock:
+            return len(self.pending)
+
+    def pop_next(self):
+        with self.lock:
+            best = None
+            best_key = None
+            loaded = []
+            for tex in self.pending:
+                if tex.loaded:
+                    loaded.append(tex)
+                    continue
+                key = tex._upload_priority()
+                if best_key is None or key < best_key:
+                    best, best_key = tex, key
+            for tex in loaded:
+                self.pending.discard(tex)
+            if best is not None:
+                self.pending.discard(best)
+            return best
+
+
 cdef class TextureLoader:
 
     def __init__(TextureLoader self, GL2Draw draw):
         self.allocated = set()
         self.free_list = [ ]
         self.total_texture_size = 0
-        self.texture_load_queue = weakref.WeakSet()
+        self.texture_load_queue = _TextureUploadQueue()
         self.draw = draw
         self.shadow_cache = renpy.gl2.gltf.ShadowCache(renpy.config.gltf_shadow_cache_size_mb * 1024 * 1024)
         self.environment_cache = renpy.gl2.gltf.ShadowCache(64 * 1024 * 1024)
@@ -157,7 +197,7 @@ cdef class TextureLoader:
         waiting to be loaded is loaded when it's drawn instead.
         """
 
-        self.texture_load_queue = weakref.WeakSet()
+        self.texture_load_queue = _TextureUploadQueue()
 
     def quit(self):
         """
@@ -363,20 +403,14 @@ cdef class TextureLoader:
         Called by GL2Draw to implement ready_one_texture.
         """
 
-        while True:
+        tex = self.texture_load_queue.pop_next()
+        if tex is None:
+            return False
 
-            try:
-                tex = self.texture_load_queue.pop()
-            except KeyError:
-                return False
-
-            if not tex.loaded:
-                tex.load(partial=True)
-                if not tex.loaded:
-                    self.texture_load_queue.add(tex)
-                return True
-
-        return False
+        tex.load(partial=True)
+        if not tex.loaded:
+            self.texture_load_queue.add(tex)
+        return True
 
 cdef class GLTexture(GL2Model):
     """
@@ -465,6 +499,22 @@ cdef class GLTexture(GL2Model):
 
     cdef bint has_mipmaps(self):
         return self.properties["mipmap"]
+
+    def _upload_priority(GLTexture self):
+        """Prioritize an already-started chunked upload, then the cheapest GPU transfer."""
+
+        cdef Py_ssize_t cost
+        cdef bint mipmap = self.properties.get("mipmap", False) if self.properties else False
+
+        if self.compressed is not None:
+            if isinstance(self.compressed, renpy.display.im.HDRImage):
+                cost = self.compressed.get_texture_size(mipmap)
+            else:
+                cost = self.compressed.compressed_size
+        else:
+            cost = <Py_ssize_t> self.width * <Py_ssize_t> self.height * (6 if mipmap else 4)
+
+        return (0 if self.uploading else 1, cost)
 
     def get_number(GLTexture self):
         return self.number if renpy.emscripten else None

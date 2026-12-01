@@ -27,7 +27,9 @@ import functools
 import hashlib
 import json
 import math
+import os
 import struct
+import sys
 import threading
 import time
 import weakref
@@ -236,6 +238,123 @@ def _standard_overrides(values):
     return uniforms, textures
 
 
+def _is_null_texture(image):
+    """Returns True for 1x1 constant Null textures that need no background decode."""
+    src = image
+    while isinstance(src, renpy.display.im.UnoptimizedTexture):
+        src = src.image
+    return isinstance(src, renpy.display.im.Null)
+
+
+def _file_size(filename):
+    """Read compressed byte size from stat or archive index without loading image bytes."""
+    name = renpy.loader.lower_map.get(filename.lower(), filename)
+    name = renpy.config.renamed_files.get(name.lower(), name)
+    if not renpy.config.force_archives:
+        try:
+            return os.path.getsize(renpy.loader.transfn(name)), name
+        except Exception:
+            pass
+    for _afn, index in renpy.loader.archives:
+        entry = index.get(name)
+        if entry:
+            return sum(len(part[0]) if len(part) == 1 else part[1] for part in entry), name
+    return None, name
+
+
+def _texture_cost(image):
+    """Estimate decode and upload weight from metadata only so lightest textures stream first."""
+    src = image
+    while isinstance(src, renpy.display.im.UnoptimizedTexture):
+        src = src.image
+    if isinstance(src, renpy.display.im.Null):
+        return (0, 0)
+    filename = ""
+    size = None
+    if isinstance(src, renpy.display.im.Data):
+        filename = src.filename
+        size = len(src.data)
+    elif isinstance(src, renpy.display.im.Image):
+        filename = src.filename
+        loader_obj = getattr(renpy.display.draw, "texture_loader", None)
+        if getattr(loader_obj, "compressed_formats", None):
+            ktx2 = filename.rpartition(".")[0] + ".ktx2"
+            if ktx2 != filename:
+                size, resolved = _file_size(ktx2)
+                if size is not None:
+                    filename = resolved
+        if size is None:
+            size, resolved = _file_size(filename)
+            if size is not None:
+                filename = resolved
+    if size is None:
+        return (2, sys.maxsize)
+    lower = filename.lower()
+    # KTX2 skips CPU decode and mipmap generation; QOI decodes much faster than PNG/JPEG.
+    if lower.endswith(".ktx2"):
+        weight = size // 4
+    elif lower.endswith(".qoi"):
+        weight = size // 2
+    else:
+        weight = size
+    return (1, weight)
+
+
+def _ordered_textures(mesh_info_list, mesh_textures, root_textures):
+    """Order unique textures by lightest mesh total first so quick props complete together."""
+    all_textures = list(dict.fromkeys([
+        *root_textures.values(),
+        *(tex for mi in mesh_info_list for tex in mesh_textures[mi].values()),
+    ]))
+    costs = {tex: _texture_cost(tex) for tex in all_textures}
+
+    def mesh_weight(mi):
+        real = [costs[tex] for tex in mesh_textures[mi].values() if costs[tex][0] > 0]
+        if not real:
+            return (0, 0)
+        return (max(tier for tier, _ in real), sum(weight for _, weight in real))
+
+    ordered = sorted(root_textures.values(), key=lambda tex: costs[tex])
+    for mi in sorted(mesh_info_list, key=mesh_weight):
+        ordered.extend(sorted(mesh_textures[mi].values(), key=lambda tex: costs[tex]))
+    return list(dict.fromkeys(ordered))
+
+
+def _placeholder_texture(uniform_name, material):
+    """Tiny neutral stand-in bound while a mesh's real textures stream in."""
+    if uniform_name in ("u_tex_normals", "u_tex_clearcoat_normals"):
+        return renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#8080ff"), premultiply=False)
+    if uniform_name == "u_tex_emissive":
+        return renpy.display.im.UnoptimizedTexture(
+            renpy.display.im.Null("#000"), premultiply=False, srgb=bool(material))
+    if uniform_name in ("u_tex_base_color", "u_tex_diffuse"):
+        return renpy.display.im.UnoptimizedTexture(
+            renpy.display.im.Null("#808080"), premultiply=False, srgb=bool(material))
+    return renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#fff"), premultiply=False)
+
+
+def _reveal_plane(mesh, world):
+    """Map mesh-local positions to a normalized [0, 1] top-to-bottom sweep, independent of parent Transforms."""
+    bounds = getattr(mesh, "bounds", None)
+    if bounds is None:
+        return (0.0, 0.0, 0.0, 0.5)
+    ax = world.ydx + 0.25 * world.zdx
+    ay = world.ydy + 0.25 * world.zdy
+    az = world.ydz + 0.25 * world.zdz
+    values = [
+        ax * x + ay * y + az * z
+        for x in (bounds[0], bounds[3])
+        for y in (bounds[1], bounds[4])
+        for z in (bounds[2], bounds[5])
+    ]
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    if span <= 0.0001:
+        return (0.0, 0.0, 0.0, 0.5)
+    inv = 1.0 / span
+    return (ax * inv, ay * inv, az * inv, -lo * inv)
+
+
 def free_memory():
     with loader_lock:
         with cache_lock:
@@ -346,6 +465,7 @@ class ModelData:
         self.scene_memory_size = 0
         self.prepared = weakref.WeakKeyDictionary()
         self.deformed = weakref.WeakKeyDictionary()
+        self.reveal = weakref.WeakKeyDictionary()
 
     def deformation_bytes(self):
         """Latest per-instance poses belong to the same import-cache budget and disappear with weak owners."""
@@ -1647,6 +1767,18 @@ class GLTFModel(Displayable):
         Nonnegative crossfade duration in elapsed shown seconds. Zero applies
         the requested weight immediately; positive values ramp from zero to
         that weight, independently of clip speed and pinned animation times.
+
+    `progressive_textures`
+        If True, renders opaque geometry immediately with a clay grey base
+        while textures decode and upload cooperatively in the background,
+        lightest meshes first. Alpha-masked and transparent meshes stay hidden
+        until their textures are GPU-resident, then dissolve in. Already-cached
+        textures display immediately without playing the clay reveal.
+
+    `texture_reveal_duration`
+        Nonnegative duration in seconds for each mesh's clay-to-textured
+        dissolve once its textures finish uploading (default 0.35). Zero swaps
+        in immediately.
     """
 
     filename: str
@@ -1668,6 +1800,8 @@ class GLTFModel(Displayable):
     animation_blend = None
     animation_blend_time = None
     animation_blend_duration = 0.0
+    progressive_textures = False
+    texture_reveal_duration = 0.35
     _animation_elapsed = 0.0
     _animation_resume = 0.0
     _animation_origin = 0.0
@@ -1722,6 +1856,8 @@ class GLTFModel(Displayable):
         animation_blend=None,
         animation_blend_time=None,
         animation_blend_duration=0.0,
+        progressive_textures=False,
+        texture_reveal_duration=0.35,
         **kwargs):
 
         super().__init__()
@@ -1731,8 +1867,11 @@ class GLTFModel(Displayable):
         else:
             shaders = shader
 
-        if type(scene) is not bool or type(animation_loop) is not bool:
-            raise TypeError("scene and animation_loop must be bools.")
+        if type(scene) is not bool or type(animation_loop) is not bool or type(progressive_textures) is not bool:
+            raise TypeError("scene, animation_loop, and progressive_textures must be bools.")
+        self.progressive_textures = progressive_textures
+        self.texture_reveal_duration = renpy.gl2.gltf.number(
+            texture_reveal_duration, "texture_reveal_duration", 0)
         if animation is not None and type(animation) not in (str, int):
             raise TypeError("animation must be a clip name or numeric index.")
         self.animation_blend = renpy.gl2.gltfscene.blend_clip(animation_blend)
@@ -1873,8 +2012,7 @@ class GLTFModel(Displayable):
         root_textures = {name: texture for name, texture in self.texture_uniforms.items()
             if model_data.mesh_info and (not self.material
                 or not all(name in mesh_textures[mi] for mi in model_data.mesh_info))}
-        textures = list(dict.fromkeys([*root_textures.values(),
-            *(texture for values in mesh_textures.values() for texture in values.values())]))
+        textures = _ordered_textures(model_data.mesh_info, mesh_textures, root_textures)
         result = materials, mesh_textures, root_textures, textures
         model_data.prepared[self] = (key, result)
         return result
@@ -1961,7 +2099,22 @@ class GLTFModel(Displayable):
         deformed = model_data.deformed.setdefault(self, {}) if self.scene else {}
         skins = {}
 
-        renpy.display.im.cache.get_textures(textures)
+        im_cache = renpy.display.im.cache
+        progressive = self.progressive_textures
+        use_reveal_shader = progressive and ("renpy.gltf.pbr" in self.shaders or "renpy.gltf.unlit" in self.shaders)
+        pending_any = False
+        revealing_any = False
+        ready = None
+        reveal_state = None
+        if progressive:
+            ready = {t: (_is_null_texture(t) or im_cache.texture_ready(t)) for t in textures}
+            for t in textures:
+                if not ready[t]:
+                    im_cache.preload_image(t)
+                    pending_any = True
+            reveal_state = model_data.reveal.setdefault(self, {})
+        else:
+            im_cache.get_textures(textures)
 
         rv = Render(0, 0)
         rv.add_property("gltf_cast_shadows", self.cast_shadows)
@@ -1983,7 +2136,8 @@ class GLTFModel(Displayable):
             rv.add_uniform(k, v)
 
         for k, v in root_textures.items():
-            tr = renpy.display.im.render_for_texture(v, width, height, st, at)
+            tex = v if (not progressive or ready.get(v, True)) else _placeholder_texture(k, self.material)
+            tr = renpy.display.im.render_for_texture(tex, width, height, st, at)
             rv.add_uniform(k, tr)
 
         for bi in model_data.blit_info:
@@ -1995,6 +2149,42 @@ class GLTFModel(Displayable):
                 uniforms = dict(uniforms)
                 uniforms.update(self.uniforms)
                 uniforms.update(materials.get(mi.material_index, ({}, {}))[0])
+
+            mi_textures = mesh_textures[mi] if self.material else mi.texture_uniforms
+            mesh_ready = True
+            reveal = 1.0
+            if progressive:
+                mesh_ready = all(ready.get(tex, True) for tex in mi_textures.values())
+                if mesh_ready and root_textures:
+                    mesh_ready = all(ready.get(tex, True)
+                        for name, tex in root_textures.items() if name not in mi_textures)
+                if not mesh_ready:
+                    reveal_state[mi] = None
+                    is_masked = self.material_alpha and uniforms.get("u_material_gltf_alphamode", 0.0) == 1.0
+                    is_blended = self.material_alpha and uniforms.get("u_material_gltf_alphamode", 0.0) == 2.0
+                    is_transmissive = ("renpy.gltf.pbr" in self.shaders
+                        and uniforms.get("u_material_transmission_factor", 0.0) > 0.0)
+                    if is_masked or is_blended or is_transmissive:
+                        continue
+                    reveal = 0.0
+                elif mi in reveal_state:
+                    started = reveal_state[mi]
+                    if started is None:
+                        if self.texture_reveal_duration > 0.0:
+                            reveal_state[mi] = st
+                            reveal = 0.0
+                            revealing_any = True
+                        else:
+                            del reveal_state[mi]
+                            reveal = 1.0
+                    else:
+                        elapsed = st - started
+                        if elapsed < 0.0 or elapsed >= self.texture_reveal_duration:
+                            del reveal_state[mi]
+                            reveal = 1.0
+                        else:
+                            reveal = elapsed / self.texture_reveal_duration
+                            revealing_any = True
 
             cr = Render(0, 0)
             mesh = mi.mesh
@@ -2044,9 +2234,16 @@ class GLTFModel(Displayable):
             if "renpy.gltf.pbr" in self.shaders:
                 for part in renpy.gl2.gltf.material_parts(uniforms):
                     cr.add_shader(part)
+            if use_reveal_shader:
+                cr.add_shader("renpy.gltf.reveal")
 
             for k, v in uniforms.items():
                 cr.add_uniform(k, v)
+            if progressive:
+                cr.add_uniform("u_gltf_texture_reveal", reveal)
+                if use_reveal_shader:
+                    cr.add_uniform("u_gltf_reveal_plane",
+                        _reveal_plane(mesh, world) if 0.0 < reveal < 1.0 else (0.0, 0.0, 0.0, 0.5))
 
             if ((uniforms.get("u_material_twosided", 0.0) > 0.5 if self.material else mi.twosided)
                     or (self.material and uniforms.get("u_material_thickness_factor", 0.0) > 0.0)):
@@ -2054,8 +2251,9 @@ class GLTFModel(Displayable):
 
             has_diffuse = False
 
-            for k, i in (mesh_textures[mi] if self.material else mi.texture_uniforms).items():
-                tr = renpy.display.im.render_for_texture(i, width, height, st, at)
+            for k, i in mi_textures.items():
+                tex = i if mesh_ready else _placeholder_texture(k, self.material)
+                tr = renpy.display.im.render_for_texture(tex, width, height, st, at)
                 cr.add_uniform(k, tr)
 
                 if k == ("u_tex_base_color" if self.material else "u_tex_diffuse"):
@@ -2063,10 +2261,15 @@ class GLTFModel(Displayable):
                     has_diffuse = True
 
             if not has_diffuse:
-                tr = renpy.display.im.render_for_texture(self.texture_uniforms.get("u_tex_diffuse", renpy.display.im.Null("#fff")), width, height, st, at)
+                fallback = (self.texture_uniforms.get("u_tex_diffuse", renpy.display.im.Null("#fff"))
+                    if mesh_ready else _placeholder_texture("u_tex_diffuse", False))
+                tr = renpy.display.im.render_for_texture(fallback, width, height, st, at)
                 cr.blit(tr, (0, 0))
 
             rv.blit(cr, (0, 0))
+
+        if pending_any or revealing_any:
+            renpy.display.render.redraw(self, 0)
 
         rv.add_property("depth", True)
         rv.add_property("texture_wrap", (renpy.uguu.GL_REPEAT, renpy.uguu.GL_REPEAT))
@@ -2083,7 +2286,10 @@ class GLTFModel(Displayable):
             return [ ]
 
     def predict_shaders(self, shaders):
-        variants = {tuple(self.shaders)}
+        reveal = (("renpy.gltf.reveal",)
+            if self.progressive_textures and ("renpy.gltf.pbr" in self.shaders or "renpy.gltf.unlit" in self.shaders)
+            else ())
+        variants = {tuple(self.shaders) + reveal}
         if "renpy.gltf.pbr" in self.shaders:
             with cache_lock:
                 data = cache.get(self.cache_key)
@@ -2093,7 +2299,7 @@ class GLTFModel(Displayable):
                     values = dict(mesh.uniforms)
                     values.update(self.uniforms)
                     values.update(materials.get(mesh.material_index, ({}, {}))[0])
-                    variants.add(tuple(self.shaders) + renpy.gl2.gltf.material_parts(values))
+                    variants.add(tuple(self.shaders) + renpy.gl2.gltf.material_parts(values) + reveal)
         parents = [shaders]
         if "renpy.gltf.peel_color" in shaders:
             base = tuple(part for part in shaders if part != "renpy.gltf.peel_color")
@@ -2885,7 +3091,9 @@ def preload():
     if predicted is None:
         return
 
-    predicted_keys = { i.cache_key for i in predicted }
+    active = list(predicted)
+    # Keep models rendered this tick until finish_predict() rotates new_predicted into predicted.
+    predicted_keys = { i.cache_key for i in active } | { i.cache_key for i in list(new_predicted) }
 
     with cache_lock:
         budget = max(0, renpy.config.gltf_model_cache_size_mb) * 1024 * 1024
@@ -2897,7 +3105,7 @@ def preload():
             retained -= cache[i].memory_size
             del cache[i]
 
-    for i in predicted:
+    for i in active:
         # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
         for d in i._prepared(i.load())[3]:
             renpy.display.im.cache.preload_image(d)

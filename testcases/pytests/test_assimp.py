@@ -44,6 +44,7 @@ def model_cache(mocker):
     cache = collections.OrderedDict()
     mocker.patch.object(assimp, "cache", cache)
     mocker.patch.object(assimp, "predicted", set())
+    mocker.patch.object(assimp, "new_predicted", set())
     mocker.patch.object(renpy.config, "gltf_model_cache_size_mb", 0)
     return cache
 
@@ -1338,8 +1339,146 @@ def test_blended_animation_controls_survive_old_and_new_save_shapes(deform_model
     {"material_overrides": {"Paint": {"color": (1, 0, 0, 1)}}},
     {"animation": True}, {"animation_loop": 1}, {"animation_time": math.nan},
     {"animation_speed": math.inf}, {"animation_offset": "1"},
+    {"progressive_textures": 1}, {"texture_reveal_duration": -0.1}, {"texture_reveal_duration": math.nan},
 ])
 def test_scene_rejects_invalid_instance_settings(options):
     """Invalid instance settings fail during construction, before prediction or GPU resource allocation."""
     with pytest.raises((ValueError, TypeError)):
         assimp.GLTFModel("unread.gltf", material=True, **options)
+
+
+def _progressive_mesh_info(texture, alphamode=0.0, transmission=0.0):
+    """Build a minimal MeshInfo with one real texture so streaming order and reveal timing run without GL."""
+    mi = assimp.MeshInfo.__new__(assimp.MeshInfo)
+    mi.mesh = SimpleNamespace(bounds=(0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+    mi.material_index = 0
+    mi.twosided = False
+    mi.properties = {}
+    mi.uniforms = {
+        "u_material_gltf_alphamode": alphamode,
+        "u_material_transmission_factor": transmission,
+    }
+    mi.texture_uniforms = {"u_tex_base_color": texture}
+    return mi
+
+
+def test_progressive_textures_stream_lightest_first_and_reveal(model_cache, mocker):
+    """Cold progressive renders show clay immediately, hide masked/blended meshes until ready, and reveal per mesh."""
+    mocker.patch.object(assimp, "new_predicted", set())
+    get_textures = mocker.patch.object(renpy.display.im.cache, "get_textures")
+    queued = []
+    mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
+    ready_set = set()
+    mocker.patch.object(renpy.display.im.cache, "texture_ready", side_effect=lambda img: img in ready_set)
+    redraw = mocker.patch.object(renpy.display.render, "redraw")
+    bound = []
+
+    def fake_render_for_texture(tex, *args):
+        bound.append(tex)
+        return Render(1, 1)
+
+    mocker.patch.object(renpy.display.im, "render_for_texture", side_effect=fake_render_for_texture)
+
+    heavy = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 4000, "heavy.png"), premultiply=False, srgb=True)
+    light = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 100, "light.png"), premultiply=False, srgb=True)
+    masked_tex = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 500, "leaf.png"), premultiply=False, srgb=True)
+    blended_tex = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 600, "glass.png"), premultiply=False, srgb=True)
+
+    mi_heavy = _progressive_mesh_info(heavy, alphamode=0.0)
+    mi_light = _progressive_mesh_info(light, alphamode=0.0)
+    mi_masked = _progressive_mesh_info(masked_tex, alphamode=1.0)
+    mi_blended = _progressive_mesh_info(blended_tex, alphamode=2.0)
+
+    model = assimp.GLTFModel("room.glb", shader="renpy.gltf.pbr", progressive_textures=True, texture_reveal_duration=0.5)
+    data = assimp.ModelData()
+    data.mesh_info = [mi_heavy, mi_light, mi_masked, mi_blended]
+    data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)
+        for mi in data.mesh_info]
+    model_cache[model.cache_key] = data
+
+    # Frame 1 (cold): no blocking decode, lightest-first preloads, opaque meshes clay, masked/blended hidden.
+    first = model.render(0, 0, 0.0, 0.0)
+    get_textures.assert_not_called()
+    assert queued == [light, masked_tex, blended_tex, heavy]
+    assert len(first.children) == 2
+    assert all("renpy.gltf.reveal" in child.shaders for child, *_ in first.children)
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in first.children] == [0.0, 0.0]
+    assert not any(tex in (heavy, light, masked_tex, blended_tex) for tex in bound)
+    redraw.assert_called_once_with(model, 0)
+
+    # Lightest mesh finishes uploading at st=0.25, starts dissolving over 0.5s, and finishes at st=0.75.
+    ready_set.add(light)
+    redraw.reset_mock()
+    bound.clear()
+    started = model.render(0, 0, 0.25, 0.25)
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in started.children] == [0.0, 0.0]
+    assert light in bound and heavy not in bound
+    mid = model.render(0, 0, 0.5, 0.5)
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in mid.children] == [0.0, pytest.approx(0.5)]
+    done_light = model.render(0, 0, 0.75, 0.75)
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in done_light.children] == [0.0, 1.0]
+
+    # Remaining textures finish: masked and blended meshes appear and reveal to 1.0, then redraws stop.
+    ready_set.update((heavy, masked_tex, blended_tex))
+    arrived = model.render(0, 0, 0.75, 0.75)
+    assert len(arrived.children) == 4
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in arrived.children] == [0.0, 1.0, 0.0, 0.0]
+    redraw.reset_mock()
+    finished = model.render(0, 0, 1.25, 1.25)
+    assert [child.uniforms["u_gltf_texture_reveal"] for child, *_ in finished.children] == [1.0, 1.0, 1.0, 1.0]
+    redraw.assert_not_called()
+
+
+def test_progressive_textures_already_cached_render_immediately(model_cache, mocker):
+    """A scene whose textures are already GPU-resident skips the clay reveal and requests no extra redraws."""
+    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(renpy.display.im.cache, "texture_ready", return_value=True)
+    preload = mocker.patch.object(renpy.display.im.cache, "preload_image")
+    redraw = mocker.patch.object(renpy.display.render, "redraw")
+    mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
+
+    tex = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 200, "cached.png"), premultiply=False, srgb=True)
+    mi = _progressive_mesh_info(tex, alphamode=0.0)
+    model = assimp.GLTFModel("room.glb", shader="renpy.gltf.unlit", progressive_textures=True, texture_reveal_duration=0.5)
+    data = assimp.ModelData()
+    data.mesh_info = [mi]
+    data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)]
+    model_cache[model.cache_key] = data
+
+    rendered = model.render(0, 0, 0.0, 0.0)
+    assert rendered.children[0][0].uniforms["u_gltf_texture_reveal"] == 1.0
+    preload.assert_not_called()
+    redraw.assert_not_called()
+
+
+def test_progressive_textures_predict_shaders_and_save_compat(mocker):
+    """Shader prediction includes renpy.gltf.reveal for built-in material shaders; old saves keep blocking defaults."""
+    predict = mocker.patch.object(renpy.gl2.gl2shadercache, "predict_shader")
+    pbr = assimp.GLTFModel("unread.glb", shader="renpy.gltf.pbr", progressive_textures=True, texture_reveal_duration=0.5)
+    pbr.predict_shaders(())
+    predict.assert_called_once_with(("renpy.gltf.pbr", "renpy.gltf.reveal"))
+
+    predict.reset_mock()
+    custom = assimp.GLTFModel("unread.glb", shader="example.custom", progressive_textures=True)
+    custom.predict_shaders(())
+    predict.assert_called_once_with(("example.custom",))
+
+    restored = pickle.loads(pickle.dumps(pbr))
+    assert restored.progressive_textures is True
+    assert restored.texture_reveal_duration == 0.5
+    del restored.progressive_textures
+    del restored.texture_reveal_duration
+    old = pickle.loads(pickle.dumps(restored))
+    assert old.progressive_textures is False
+    assert old.texture_reveal_duration == pytest.approx(0.35)
+
+
+def test_preload_retains_model_rendered_before_finish_predict(model_cache):
+    """A model queued into new_predicted on frame 1 must not be evicted when texture preloading wakes assimp.preload()."""
+    model = assimp.GLTFModel("active-frame1.glb", shader="renpy.gltf.pbr", progressive_textures=True)
+    data = assimp.ModelData()
+    data.memory_size = 1024
+    model_cache[model.cache_key] = data
+    assimp.new_predicted.add(model)
+    assimp.preload()
+    assert model_cache.get(model.cache_key) is data

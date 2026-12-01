@@ -1498,6 +1498,23 @@ original draw order for existing shaders and saves. Switch the shader and this
 option together. Displayables supplied as texture overrides must also provide
 straight-alpha texture data when the option is enabled.
 
+Progressive texture loading
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``GLTFModel(..., progressive_textures=True)`` avoids blocking the first frame on
+texture decoding and GPU uploads. Opaque geometry renders immediately with a
+neutral clay base while textures decode in the background and upload
+cooperatively, lightest meshes first. Alpha-masked and transparent meshes stay
+hidden until their textures finish uploading, then dissolve in alongside each
+mesh's reveal.
+
+When using ``renpy.gltf.pbr`` or ``renpy.gltf.unlit``, each mesh sweeps from
+clay to its full material over ``texture_reveal_duration`` seconds (default
+``0.35``) once all of its textures are GPU-resident. Pair this with
+``config.texture_upload_chunk_size`` (or external KTX2 textures) to keep upload
+steps within a single frame budget. If a model's textures are already cached and
+uploaded, it renders textured immediately without replaying the clay reveal.
+
 Visibility and texture diagnostics
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

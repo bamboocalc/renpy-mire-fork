@@ -129,6 +129,9 @@ class Cache:
         # Images that we tried, and failed, to preload.
         self.preload_blacklist: set[ImageBase] = set()
 
+        # Images dropped from preloading this tick because the cache was full.
+        self.preload_dropped: set[ImageBase] = set()
+
         # The size of the cache, in pixels.
         self.cache_limit = 0
 
@@ -255,6 +258,7 @@ class Cache:
             self.first_preload_in_tick = True
 
             self.added.clear()
+            self.preload_dropped.clear()
 
     def clear_variable_size(self):
         """
@@ -284,6 +288,7 @@ class Cache:
             self.preloads.clear()
             self.first_preload_in_tick = True
             self.added.clear()
+            self.preload_dropped.clear()
 
         if renpy.config.debug_image_cache:
             renpy.display.ic_log.write("----")
@@ -392,6 +397,40 @@ class Cache:
         elif isinstance(texture, renpy.display.render.Render):
             for child, _x, _y, _focus, _main in texture.children:
                 self._ready_texture(child)
+
+    @classmethod
+    def _texture_loaded(cls, texture) -> bool:
+        """Returns True once every GPU texture inside `texture` has finished uploading."""
+
+        if isinstance(texture, renpy.gl2.gl2texture.GLTexture):
+            return bool(texture.loaded)
+        if isinstance(texture, renpy.gl2.gl2model.GL2Model):
+            for child in (texture.tex0, texture.tex1, texture.tex2, texture.tex3):
+                if child is not None and not cls._texture_loaded(child):
+                    return False
+            if texture.uniforms:
+                for value in texture.uniforms.values():
+                    if isinstance(value, renpy.gl2.gl2texture.GLTexture) and not value.loaded:
+                        return False
+            return True
+        if isinstance(texture, renpy.display.render.Render):
+            return all(cls._texture_loaded(child) for child, _x, _y, _focus, _main in texture.children)
+        return True
+
+    def texture_ready(self, image: Any) -> bool:
+        """
+        Returns True when `image` can be bound without blocking on a decode or GPU upload.
+        Uncacheable, failed, or overfull-dropped images return True so callers fall back to demand load.
+        """
+
+        if not isinstance(image, ImageBase) or not image.cache:
+            return True
+
+        ce = self.cache.get(image)
+        if ce is not None and ce.texture is not None:
+            return self._texture_loaded(ce.texture)
+
+        return image in self.preload_blacklist or image in self.preload_dropped
 
     def _get(self, image: "ImageBase", predict: bool = False, texture: bool = False, render: bool = False) -> Any:
         if render:
@@ -725,6 +764,7 @@ class Cache:
                 for i in self.preloads:
                     renpy.display.ic_log.write(f"Overfull {i!r}")
 
+            self.preload_dropped.update(self.preloads)
             self.preloads.clear()
 
             return
@@ -750,6 +790,7 @@ class Cache:
                     if renpy.config.debug_image_cache:
                         for image in self.preloads:
                             renpy.display.ic_log.write(f"Overfull {image!r}")
+                    self.preload_dropped.update(self.preloads)
                     self.preloads.clear()
                 else:
                     count = min(len(self.preloads), self.decode_pool_workers * 2 - len(futures))
