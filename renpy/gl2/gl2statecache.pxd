@@ -55,6 +55,9 @@ cdef class GLStateCache:
     cdef bint color_mask_b
     cdef bint color_mask_a
 
+    # Whether GL_DEPTH_TEST is enabled.
+    cdef bint depth_test
+
     # A bitmask of the currently enabled vertex attribute arrays.
     cdef unsigned int enabled_attrib_mask
 
@@ -95,6 +98,8 @@ cdef class GLStateCache:
     )
 
     cdef void set_color_mask(GLStateCache self, bint r, bint g, bint b, bint a)
+
+    cdef void set_depth_test(GLStateCache self, bint enabled)
 
     cdef void sync_attrib_arrays(GLStateCache self, unsigned int required_mask)
 

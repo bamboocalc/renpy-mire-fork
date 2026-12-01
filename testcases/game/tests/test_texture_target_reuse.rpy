@@ -22,14 +22,15 @@
 
 init python:
 
-    def target_reuse__make(color=None, size=64, mipmap=False):
-        """Renders an HDR target with a depth texture, with a depth-writing left half when given a color."""
+    def target_reuse__make(color=None, size=64, mipmap=False, hdr=True):
+        """Renders an HDR or RGBA8 target, with a depth texture when hdr is true."""
         render = renpy.display.render.Render(size, size)
-        render.add_property("depth", True)
+        if hdr:
+            render.add_property("depth", True)
         if color:
             render.blit(renpy.render(Solid(color, xysize=(size // 2, size)), size, size, 0, 0), (0, 0))
         return renpy.display.draw.texture_loader.render_to_texture(render,
-            {"hdr": True, "depth_texture": True, "mipmap": mipmap, "drawable_resolution": False})
+            {"hdr": hdr, "depth_texture": hdr, "mipmap": mipmap, "drawable_resolution": False})
 
     def target_reuse__sample(texture, zoom=1.0, x=0.25):
         """Draws a target at the given zoom and samples a pixel across its width."""
@@ -44,22 +45,23 @@ init python:
         w, h = surface.get_size()
         return tuple(surface.get_at((int(w * x), h // 2)))
 
-    def target_reuse__redraw(mipmap):
+    def target_reuse__redraw(mipmap, hdr=True):
         """Replaces a dead red target with an empty one before the frame's cleanup."""
         loader = renpy.display.draw.texture_loader
         loader.cleanup()
-        old = target_reuse__make("#f00", mipmap=mipmap)
+        old = target_reuse__make("#f00", mipmap=mipmap, hdr=hdr)
         red = target_reuse__sample(old)[:3]
-        near = target_reuse__sample(old.depth_texture)[0] < 255
-        numbers = old.number, old.depth_texture.number
+        near = target_reuse__sample(old.depth_texture)[0] < 255 if hdr else True
+        numbers = (old.number, old.depth_texture.number) if hdr else (old.number,)
         size = loader.get_texture_size()
         old = None
-        new = target_reuse__make(mipmap=mipmap)
+        new = target_reuse__make(mipmap=mipmap, hdr=hdr)
+        new_numbers = (new.number, new.depth_texture.number) if hdr else (new.number,)
         return dict(red=red, near=near,
-            reused=(new.number, new.depth_texture.number) == numbers,
+            reused=new_numbers == numbers,
             same_size=loader.get_texture_size() == size,
             color=target_reuse__sample(new), shrunk=target_reuse__sample(new, 0.125),
-            depth=target_reuse__sample(new.depth_texture)[0])
+            depth=target_reuse__sample(new.depth_texture)[0] if hdr else 255)
 
     def target_reuse__sampler():
         """Compares a magnified edge after the dead target was sampled nearest with one from fresh storage."""
@@ -79,7 +81,7 @@ init python:
         loader.cleanup()
         old = target_reuse__make("#f00")
         numbers = old.number, old.depth_texture.number
-        size, mipmap = 64, False
+        size, mipmap, hdr = 64, False, True
         if case == "alive":
             new = target_reuse__make()
             return bool({new.number, new.depth_texture.number} & set(numbers))
@@ -87,10 +89,12 @@ init python:
             size = 32
         elif case == "mip_layout":
             mipmap = True
+        elif case == "format":
+            hdr = False
         elif case == "added_mipmap":
             old.add_mipmap()
         old = None
-        new = target_reuse__make(size=size, mipmap=mipmap)
+        new = target_reuse__make(size=size, mipmap=mipmap, hdr=hdr)
         return new.number == numbers[0]
 
     def target_reuse__released():
@@ -106,10 +110,11 @@ init python:
 testsuite texture_target_reuse:
 
     testcase redraw_reuses_cleared_storage:
-        description "A changing glTF scene allocated and deleted its HDR and depth targets on every frame."
+        description "A changing scene or effect allocated and deleted its RTT targets on every frame."
         parameter mipmap = [False, True]
+        parameter hdr = [True, False]
 
-        $ _reuse = target_reuse__redraw(mipmap)
+        $ _reuse = target_reuse__redraw(mipmap, hdr)
         assert eval _reuse["red"][0] > 200 and _reuse["near"]
         assert eval _reuse["color"][:3] == (0, 0, 0) and _reuse["shrunk"][:3] == (0, 0, 0)
         assert eval _reuse["depth"] == 255
@@ -122,7 +127,7 @@ testsuite texture_target_reuse:
         assert eval _reuse_reset
 
     testcase unsuitable_storage_is_left_alone:
-        parameter case = ["alive", "size", "mip_layout", "added_mipmap"]
+        parameter case = ["alive", "size", "mip_layout", "format", "added_mipmap"]
 
         assert eval not target_reuse__mismatch(case)
 

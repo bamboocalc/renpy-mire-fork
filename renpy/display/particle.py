@@ -22,12 +22,14 @@
 # This code supports sprite and particle animation.
 
 import math
+import operator
 import random
-
 from typing import Callable, Union
 
 import renpy
 from renpy.display.render import render
+
+_zorder_key = operator.attrgetter("zorder")
 
 
 # Distribution functions.
@@ -330,8 +332,10 @@ class SpriteManager(renpy.display.displayable.Displayable):
 
         if self.dead_child:
             self.children = [i for i in self.children if i.live]
+            self.dead_child = False
 
-        self.children.sort(key=lambda sc: sc.zorder)
+        if len(self.children) > 1:
+            self.children.sort(key=_zorder_key)
 
         caches = []
 
@@ -407,6 +411,7 @@ class SpriteManager(renpy.display.displayable.Displayable):
 
     def destroy_all(self):
         self.children = []
+        self.dead_child = False
 
 
 class ParticleList(list):

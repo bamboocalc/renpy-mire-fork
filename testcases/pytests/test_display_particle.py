@@ -193,3 +193,26 @@ def test_sprite_events_go_to_the_rendered_copy_once_it_has_rendered():
 
     assert sprite.cache.child_copy.seen == [("click", 0.75)]
     assert template.seen == []
+
+
+def test_sprite_manager_clears_dead_child_and_sorts_zorder(mocker):
+    """Pruning destroyed sprites resets dead_child so later renders do not refilter every frame.
+
+    Patches particle.render because pytest initializes the engine without style definitions.
+    """
+
+    mocker.patch("renpy.display.particle.render", return_value=renpy.display.render.Render(1, 1))
+    manager = SpriteManager()
+    back = manager.create(Null())
+    back.zorder = 10
+    dead = manager.create(Null())
+    front = manager.create(Null())
+    front.zorder = 1
+
+    dead.destroy()
+    assert manager.dead_child is True
+
+    manager.render(100, 100, 0.0, 0.0)
+
+    assert manager.dead_child is False
+    assert manager.children == [front, back]

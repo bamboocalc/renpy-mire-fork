@@ -2397,16 +2397,12 @@ cdef class GL2DrawingContext:
         if shadow_viewport is not None:
             glGetIntegerv(GL_VIEWPORT, previous_viewport)
             glViewport(shadow_viewport[0], shadow_viewport[1], shadow_viewport[2], shadow_viewport[3])
-        depth_test = self.has_depth and not self.properties.get("depth_test", True)
-        if depth_test:
-            glDisable(GL_DEPTH_TEST)
+        self.state_cache.set_depth_test(self.has_depth and self.properties.get("depth_test", True))
         try:
             program.draw(self, model, mesh)
             if profiler is not None:
                 profiler.record(category, time.perf_counter() - started, draws=1, triangles=mesh.triangles)
         finally:
-            if depth_test:
-                glEnable(GL_DEPTH_TEST)
             if shadow_viewport is not None:
                 glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3])
 
@@ -2616,7 +2612,7 @@ cdef class GL2DrawingContext:
 
                 glDepthMask(True)
                 glClear(GL_DEPTH_BUFFER_BIT)
-                glEnable(GL_DEPTH_TEST)
+                self.state_cache.set_depth_test(True)
                 glDepthFunc(GL_LEQUAL)
 
                 self.has_depth = True
@@ -2714,7 +2710,7 @@ cdef class GL2DrawingContext:
 
         if has_depth:
             self.draw_transparent()
-            glDisable(GL_DEPTH_TEST)
+            self.state_cache.set_depth_test(False)
 
             self.has_depth = False
 
@@ -2804,7 +2800,7 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
         # Texture uploads between passes draw a quad, which a culling model left behind would discard.
         set_cull_face(None)
         glDepthMask(True)
-        glDisable(GL_DEPTH_TEST)
+        state_cache.set_depth_test(False)
 
         # Restore the GL state to Ren'Py's defaults after the render pass.
         state_cache.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)

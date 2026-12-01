@@ -746,10 +746,10 @@ cdef class GLTexture(GL2Model):
 
         cdef GLuint premultiplied = 0
 
-        if self.properties["hdr"]:
-            # A changing scene replaces these every frame, and drivers are slow to create and delete them.
-            self.storage = ("hdr", tw, th, renpy.config.max_mipmap_level if self.has_mipmaps() else 0)
-            premultiplied = loader.take_freed(self.storage)
+        # A changing scene or effect replaces these every frame, and drivers are slow to create and delete them.
+        kind = "hdr" if self.properties["hdr"] else ("srgb" if properties.get("srgb", False) else "rgba")
+        self.storage = (kind, tw, th, renpy.config.max_mipmap_level if self.has_mipmaps() else 0)
+        premultiplied = loader.take_freed(self.storage)
 
         cdef bint allocate = not premultiplied
 
@@ -787,7 +787,7 @@ cdef class GLTexture(GL2Model):
 
             glBindTexture(GL_TEXTURE_2D, premultiplied)
             if not self.properties["hdr"]:
-                glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, tw, th, 0)
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th)
             self.depth_texture = depth_texture
             complete = True
         finally:

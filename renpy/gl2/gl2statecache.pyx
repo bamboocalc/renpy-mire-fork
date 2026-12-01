@@ -59,6 +59,7 @@ cdef class GLStateCache:
         self.color_mask_g = True
         self.color_mask_b = True
         self.color_mask_a = True
+        self.depth_test = False
 
         self.enabled_attrib_mask = 0
 
@@ -103,6 +104,9 @@ cdef class GLStateCache:
         self.color_mask_g = True
         self.color_mask_b = True
         self.color_mask_a = True
+
+        glDisable(GL_DEPTH_TEST)
+        self.depth_test = False
 
         # Disable all previously enabled vertex attribute arrays.
         if self.enabled_attrib_mask:
@@ -174,6 +178,7 @@ cdef class GLStateCache:
         self.color_mask_g = True
         self.color_mask_b = True
         self.color_mask_a = True
+        self.depth_test = False
 
         # A new context starts with no vertex attribute arrays enabled.
         self.enabled_attrib_mask = 0
@@ -273,6 +278,15 @@ cdef class GLStateCache:
             self.color_mask_g = g
             self.color_mask_b = b
             self.color_mask_a = a
+
+    cdef void set_depth_test(GLStateCache self, bint enabled):
+        if enabled != self.depth_test:
+            if enabled:
+                glEnable(GL_DEPTH_TEST)
+            else:
+                glDisable(GL_DEPTH_TEST)
+
+            self.depth_test = enabled
 
     cdef void sync_attrib_arrays(GLStateCache self, unsigned int required_mask):
         """
