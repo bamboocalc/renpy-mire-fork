@@ -112,7 +112,10 @@ testsuite shaders:
             compiled = 0
 
             # Parts that call a function from another part, which production always adds with them.
-            companions = {"renpy.gltf.dof": ("renpy.gltf.scene_depth",)}
+            companions = {
+                "renpy.gltf.dof": ("renpy.gltf.scene_depth",),
+                "renpy.gltf.dof_painterly": ("renpy.gltf.scene_depth",),
+            }
 
             for name in sorted(renpy.gl2.gl2shadercache.shader_part):
                 if not name.startswith("renpy."):
