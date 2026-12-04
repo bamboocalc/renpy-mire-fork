@@ -1284,9 +1284,7 @@ class Interface:
         renpy.display.render.free_memory()
 
         renpy.display.draw.kill_textures()
-
-        if keep_const_size and not (renpy.android or renpy.ios):
-            renpy.display.im.cache.requeue_unloaded_textures()
+        renpy.display.im.cache.requeue_unloaded_textures()
 
     def kill_surfaces(self):
         """

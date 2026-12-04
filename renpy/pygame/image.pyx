@@ -111,7 +111,7 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
         elif ext == b"QOI":
             # Same pixels as SDL_image's QOI loader, decoded faster.
             with nogil:
-                if IMG_isQOI(iostream):
+                if SDL_TellIO(iostream) < 0 or IMG_isQOI(iostream):
                     img = Pygame_SDL3_LoadQOI_IO(iostream, &qoi_opaque)
                 else:
                     img = IMG_LoadTyped_IO(iostream, False, ext_c)

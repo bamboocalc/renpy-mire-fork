@@ -57,6 +57,7 @@
         "renpy/gl2/gl2mesh2.pyi": true,
         "renpy/gl2/gl2mesh3.pyi": true,
         "renpy/gl2/gl2model.pyi": true,
+        "renpy/gl2/gl2physics.pyi": true,
         "renpy/gl2/gl2polygon.pyi": true,
         "renpy/gl2/gl2shader.pyi": true,
         "renpy/gl2/gl2statecache.pyi": true,

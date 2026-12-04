@@ -674,7 +674,10 @@ class Cache:
 
         to_flush = []
 
-        for ce in list(self.cache.values()):
+        with self.lock:
+            values = list(self.cache.values())
+
+        for ce in values:
             if fn in ce.what.predict_files():
                 to_flush.append(ce)
 

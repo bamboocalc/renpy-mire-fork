@@ -312,6 +312,48 @@ def test_qoi_header_marks_images_without_alpha_opaque(filename, channels, chunk,
     assert bytes(surface.get_buffer()) == expected_pixels
 
 
+def test_load_image_handles_non_seekable_stream_and_closes_on_error(mocker):
+    """Non-seekable file-likes bypass the QOI magic probe, and failed probes close the wrapped IOStream."""
+    data = b"qoif" + struct.pack(">IIBB", 1, 1, 3, 0) + bytes((0xFE, 5, 6, 7)) + bytes(7) + b"\x01"
+
+    class NonSeekableStream:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(payload)
+
+        def readable(self):
+            return True
+
+        def seekable(self):
+            return False
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    surf = renpy.display.pgrender.load_image(NonSeekableStream(data), "texture.qoi", copy=False)
+    assert surf.opaque is True
+    assert bytes(surf.get_buffer()) == bytes((5, 6, 7, 255))
+
+    class FailingSeekStream(NonSeekableStream):
+        def seekable(self):
+            return True
+
+        def tell(self):
+            raise OSError("tell failed")
+
+    opened = []
+    real_open_io = renpy.pygame.iostream.open_io
+
+    def track_open_io(*args, **kwargs):
+        stream = real_open_io(*args, **kwargs)
+        opened.append(stream)
+        return stream
+
+    mocker.patch.object(renpy.pygame.iostream, "open_io", side_effect=track_open_io)
+    with pytest.raises(Exception, match="Could not load image"):
+        renpy.display.pgrender.load_image(FailingSeekStream(data), "texture.png", copy=False)
+    assert len(opened) == 1 and opened[0].closed is True
+
+
 def test_srgb_requires_straight_alpha():
     """Premultiplying encoded color before sRGB decoding would corrupt both filtering and material calculations."""
     with pytest.raises(ValueError, match="premultiply=False"):
