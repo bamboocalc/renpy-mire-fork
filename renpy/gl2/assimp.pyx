@@ -2704,6 +2704,18 @@ class GLTFScene(Displayable):
         models drawn with ``renpy.gltf.baked_srgb``, through unchanged. The
         default is ``"reinhard"``.
 
+    `msaa`
+        Multisample anti-aliasing sample count for the scene render target:
+        ``0`` (default, disabled), ``2``, ``4``, or ``8``. Clamped to the
+        GPU's supported sample count and skipped when ``transparency_layers``
+        depth peeling is active.
+
+    `mipmap`
+        If true, generates mipmaps on the resolved HDR scene texture so
+        post-process shaders (such as :class:`GLTFDepthOfField` with
+        ``mode="painterly"``) can sample smooth filtered levels. The default
+        is False.
+
     Supported on desktop only. Requires OpenGL 3.0 and half-float color attachments.
     Unsupported renderers raise an error rather than silently clipping HDR.
     """
@@ -2729,6 +2741,8 @@ class GLTFScene(Displayable):
     reflection_probes = ()
     reflection_models = ()
     tone_mapping = "reinhard"
+    msaa = 0
+    mipmap = False
 
     def __init__(self, child, *, light_direction=(0, -1, 1), light_color=(3, 3, 3),
                  environment=None, environment_intensity=1.0, environment_rotation=0.0, exposure=1.0,
@@ -2736,7 +2750,8 @@ class GLTFScene(Displayable):
                  shadow_size=512, shadow_bias=0.0005, transmission=True, shadow_cache=True,
                  refraction_batch=True, depth_output=False, environment_quality="low", reflection_probes=(),
                  transparency_layers=0, refraction_margin=0.0, shadow_cascades=1, shadow_distance=50.0,
-                 colored_shadows=False, caustics=False, tone_mapping="reinhard", **properties):
+                 colored_shadows=False, caustics=False, tone_mapping="reinhard", msaa=0, mipmap=False,
+                 **properties):
         super().__init__(**properties)
         self.child = renpy.easy.displayable(child)
         self._duplicatable = self.child._duplicatable
@@ -2790,6 +2805,12 @@ class GLTFScene(Displayable):
         if tone_mapping not in ("reinhard", None):
             raise ValueError("tone_mapping must be \"reinhard\" or None.")
         self.tone_mapping = tone_mapping
+        if type(msaa) is not int or msaa not in (0, 2, 4, 8):
+            raise ValueError("msaa must be 0, 2, 4, or 8.")
+        self.msaa = msaa
+        if type(mipmap) is not bool:
+            raise ValueError("mipmap must be a bool.")
+        self.mipmap = mipmap
 
         self.environment_quality = environment_quality
         if environment_quality not in ("low", "medium", "high"):
@@ -2844,10 +2865,12 @@ class GLTFScene(Displayable):
             lights.insert(0, (light, light.position, light.direction))
         lights = [entry for entry in lights if entry[0].intensity and any(entry[0].color)]
         scene = Render(width, height)
+        scene_msaa = 0 if self.transparency_layers else self.msaa
         if coverage is not None:
             scene.add_property("gltf_pixel_resolution", True)
             scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
-                "gltf_depth_required": True, "mipmap": False, "drawable_resolution": False})
+                "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
+                "drawable_resolution": False})
         scene.add_property("gltf_refraction_batch", self.refraction_batch)
         scene.blit(child, (0, 0))
         scene.add_uniform("u_gltf_light_direction", self.light_direction)
@@ -2949,7 +2972,11 @@ class GLTFScene(Displayable):
         rv.add_uniform("u_gltf_exposure", self.exposure)
         rv.add_uniform("u_gltf_tone_mapping", float(self.tone_mapping == "reinhard"))
         rv.add_property("hdr", True)
-        rv.add_property("mipmap", False)
+        rv.add_property("mipmap", self.mipmap)
+        if scene_msaa:
+            rv.add_property("msaa", scene_msaa)
+        if self.mipmap:
+            rv.add_property("texture_scaling_tex0", (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR_MIPMAP_LINEAR))
         if refractive:
             rv.add_property("depth_texture", True)
             rv.add_property("gltf_depth_required", True)
@@ -2962,7 +2989,8 @@ class GLTFScene(Displayable):
             if any(renpy.gl2.gltf.matrix_values(record[3]) != renpy.gl2.gltf.matrix_values(projection) for record in meshes):
                 raise ValueError("GLTFScene depth output requires one shared camera projection.")
             scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
-                "gltf_depth_required": True, "mipmap": False, "drawable_resolution": coverage is None})
+                "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
+                "drawable_resolution": coverage is None})
             rv.add_shader("renpy.gltf.scene_depth")
             rv.add_uniform("u_gltf_scene_depth", scene)
             # Shaders above the scene map a_tex_coord through this onto a guarded depth texture.
@@ -3038,19 +3066,30 @@ class GLTFDepthOfField(Displayable):
         Zero reproduces the ordinary scene output. The 16-sample gather
         rejects closer surfaces at depth discontinuities; it approximates
         defocus and does not trace a physical camera aperture.
+
+    `mode`
+        ``"blur"`` (default) uses a 16-sample depth-gated gather.
+        ``"painterly"`` combines a foreground-safe mip pre-blur with
+        hexagonal per-channel brush dilation in linear HDR; pair with
+        ``GLTFScene(..., depth_output=True, mipmap=True)`` for smooth
+        high-radius brushwork.
     """
 
     focus_distance = 5.0
     focus_range = 1.0
     max_blur = 8.0
+    mode = "blur"
 
-    def __init__(self, child, *, focus_distance=5.0, focus_range=1.0, max_blur=8.0, **properties):
+    def __init__(self, child, *, focus_distance=5.0, focus_range=1.0, max_blur=8.0, mode="blur", **properties):
         super().__init__(**properties)
         self.child = renpy.easy.displayable(child)
         self._duplicatable, self._save_target = self.child._duplicatable, self.child._save_target
         self.focus_distance = renpy.gl2.gltf.number(focus_distance, "focus_distance", 0.000001)
         self.focus_range = renpy.gl2.gltf.number(focus_range, "focus_range", 0.000001)
         self.max_blur = renpy.gl2.gltf.number(max_blur, "max_blur", 0, 32)
+        if mode not in ("blur", "painterly"):
+            raise ValueError('mode must be "blur" or "painterly".')
+        self.mode = mode
 
     _duplicate = GLTFScene._duplicate
     _in_current_store = GLTFScene._in_current_store
@@ -3068,7 +3107,10 @@ class GLTFDepthOfField(Displayable):
         rv.depends_on(source, focus=True)
         rv.blit(scene, (0, 0), focus=False)
         rv.mesh = True
-        rv.add_shader("renpy.gltf.dof")
+        shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
+        rv.add_shader(shader)
+        if self.mode == "painterly":
+            rv.add_property("texture_scaling_tex0", (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR_MIPMAP_LINEAR))
         if source.properties is not None and "mesh_oversample" in source.properties:
             rv.add_property("mesh_oversample", source.properties["mesh_oversample"])
         rv.add_shader("renpy.gltf.scene_depth")
@@ -3092,10 +3134,11 @@ class GLTFDepthOfField(Displayable):
         return [self.child]
 
     def predict_shaders(self, shaders):
-        renpy.gl2.gl2shadercache.predict_shader(shaders + ("renpy.gltf.dof", "renpy.gltf.scene_depth"))
+        shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
+        renpy.gl2.gl2shadercache.predict_shader(shaders + (shader, "renpy.gltf.scene_depth"))
         child = self.child._target()
         if getattr(child, "refraction_margin", 0):
-            renpy.gl2.gl2shadercache.predict_shader(shaders + ("renpy.gltf.dof", "renpy.gltf.scene_depth", "renpy.gltf.guard"))
+            renpy.gl2.gl2shadercache.predict_shader(shaders + (shader, "renpy.gltf.scene_depth", "renpy.gltf.guard"))
         return ()
 
 

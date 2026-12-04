@@ -1200,10 +1200,14 @@ For depth of field, enable ``GLTFScene(..., depth_output=True)`` and wrap it in
 Filtering gathers 16 samples in linear HDR before tone mapping. The maximum
 radius is measured in drawable pixels and capped at 32. Subpixel radii below
 a quarter pixel remain sharp, avoiding blur caused by depth reconstruction
-noise. A closer depth discontinuity rejects background-gather samples. This
-is an approximate defocus effect, not aperture ray tracing or full foreground
-bokeh. All meshes must share one camera projection. Keep UI outside the effect,
-and recreate the displayable to change its settings with save/rollback support.
+noise. A closer depth discontinuity rejects background-gather samples. Pass
+``mode="painterly"`` for a mip-assisted soft painterly depth filter (pair with
+``GLTFScene(..., depth_output=True, mipmap=True)`` for smooth high-radius
+brushwork), and ``msaa=4`` on ``GLTFScene`` for multisample anti-aliasing of
+scene geometry. This is an approximate defocus effect, not aperture ray tracing
+or full foreground bokeh. All meshes must share one camera projection. Keep UI
+outside the effect, and recreate the displayable to change its settings with
+save/rollback support.
 
 A scene with ``depth_output=True`` also offers its depth to shaders applied
 above it, for example through a :class:`Transform` ``shader``. Such a shader

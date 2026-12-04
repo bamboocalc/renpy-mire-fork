@@ -2026,6 +2026,7 @@ cdef class GL2Draw:
             self.texture_loader.shadow_cache.clear()
             self.texture_loader.environment_cache.clear()
             self.texture_loader.dequeue_textures()
+            self.texture_loader.free_msaa()
             self.texture_loader.cleanup()
 
     def set_gltf_profiling(self, enabled=True):

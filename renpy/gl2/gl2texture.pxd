@@ -62,10 +62,21 @@ cdef class TextureLoader:
 
     cdef readonly bint srgb_textures
     cdef readonly bint hdr_targets
+    cdef public GLint max_samples
+
+    # Reusable multisample framebuffer for render-to-texture MSAA targets.
+    cdef GLuint msaa_fbo
+    cdef GLuint msaa_resolve_fbo
+    cdef GLuint msaa_color_rbo
+    cdef GLuint msaa_depth_rbo
+    cdef object msaa_config
+    cdef set msaa_unsupported
 
     cdef public dict upload_stats
     cdef public object shadow_cache
     cdef public object environment_cache
+
+    cdef bint bind_msaa_fbo(TextureLoader self, int samples, GLenum color_format, int tw, int th, bint need_depth)
 
 
 cdef class GLTexture(GL2Model):

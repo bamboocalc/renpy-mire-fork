@@ -277,7 +277,7 @@ def test_old_scene_shape_uses_compatibility_defaults():
     scene = assimp.GLTFScene(renpy.display.layout.Null())
     for name in ("lights", "import_lights", "meters_per_unit", "shadows", "shadow_size", "shadow_bias", "transmission",
                  "shadow_cache", "depth_output", "refraction_batch", "transparency_layers", "refraction_margin",
-                 "shadow_cascades", "shadow_distance", "colored_shadows", "caustics", "tone_mapping"):
+                 "shadow_cascades", "shadow_distance", "colored_shadows", "caustics", "tone_mapping", "msaa", "mipmap"):
         delattr(scene, name)
     restored = pickle.loads(pickle.dumps(scene))
     assert not restored.import_lights and not restored.shadows and not restored.transmission
@@ -289,6 +289,7 @@ def test_old_scene_shape_uses_compatibility_defaults():
     assert not restored.colored_shadows
     assert not restored.caustics
     assert restored.tone_mapping == "reinhard"
+    assert restored.msaa == 0 and not restored.mipmap
 
 
 def test_scene_and_light_options_survive_pickling():
@@ -296,9 +297,10 @@ def test_scene_and_light_options_survive_pickling():
     scene = assimp.GLTFScene(renpy.display.layout.Null(),
         lights=(gltf.GLTFLight("spot", position=(2, 3, 4), intensity=8, range=10),),
         meters_per_unit=0.01, shadow_size=256, shadow_bias=0.001, shadow_cache=False,
-        shadow_cascades=4, shadow_distance=25, caustics=True, tone_mapping=None)
+        shadow_cascades=4, shadow_distance=25, caustics=True, tone_mapping=None, msaa=4, mipmap=True)
     restored = pickle.loads(pickle.dumps(scene))
     assert restored.tone_mapping is None
+    assert restored.msaa == 4 and restored.mipmap
     assert restored.shadows and restored.transmission and restored.import_lights
     assert not restored.shadow_cache
     assert restored.shadow_cascades == 4 and restored.shadow_distance == 25
@@ -310,12 +312,17 @@ def test_scene_and_light_options_survive_pickling():
 
 def test_depth_of_field_scene_survives_pickling():
     """Depth effects save only the scene and optical parameters; renderer textures remain outside the save."""
-    scene = assimp.GLTFScene(renpy.display.layout.Null(), depth_output=True)
-    effect = assimp.GLTFDepthOfField(scene, focus_distance=3.0, focus_range=0.4, max_blur=12)
+    scene = assimp.GLTFScene(renpy.display.layout.Null(), depth_output=True, msaa=4, mipmap=True)
+    effect = assimp.GLTFDepthOfField(scene, focus_distance=3.0, focus_range=0.4, max_blur=12, mode="painterly")
     restored = pickle.loads(pickle.dumps(effect))
     assert restored.focus_distance == 3.0 and restored.focus_range == 0.4 and restored.max_blur == 12
-    assert restored.child.depth_output
+    assert restored.mode == "painterly"
+    assert restored.child.depth_output and restored.child.msaa == 4 and restored.child.mipmap
     assert restored.visit() == [restored.child]
+
+    legacy = assimp.GLTFDepthOfField(scene)
+    delattr(legacy, "mode")
+    assert pickle.loads(pickle.dumps(legacy)).mode == "blur"
 
 
 def test_depth_of_field_accepts_an_image_name(mocker):
@@ -352,11 +359,18 @@ def test_camera_selection_and_shared_source_survive_pickling():
 
 
 @pytest.mark.parametrize("options", [{"focus_distance": 0}, {"focus_range": -1}, {"max_blur": 33},
-    {"focus_distance": math.nan}, {"max_blur": math.inf}])
+    {"focus_distance": math.nan}, {"max_blur": math.inf}, {"mode": "mosaic"}])
 def test_depth_of_field_rejects_invalid_settings(options):
     """Optical settings are checked before division, shader compilation or GPU allocation."""
     with pytest.raises(ValueError):
         assimp.GLTFDepthOfField(renpy.display.layout.Null(), **options)
+
+
+@pytest.mark.parametrize("options", [{"msaa": -1}, {"msaa": 3}, {"msaa": 16}, {"msaa": True}, {"mipmap": 1}])
+def test_scene_rejects_invalid_msaa_and_mipmap(options):
+    """Target anti-aliasing and mipmap flags are validated before framebuffer allocation."""
+    with pytest.raises(ValueError):
+        assimp.GLTFScene(renpy.display.layout.Null(), **options)
 
 
 def test_scene_accepts_a_light_generator():

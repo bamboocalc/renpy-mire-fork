@@ -131,6 +131,13 @@ cdef class TextureLoader:
         self.shadow_cache = renpy.gl2.gltf.ShadowCache(renpy.config.gltf_shadow_cache_size_mb * 1024 * 1024)
         self.environment_cache = renpy.gl2.gltf.ShadowCache(64 * 1024 * 1024)
         self.compressed_formats = set()
+        self.max_samples = 0
+        self.msaa_fbo = 0
+        self.msaa_resolve_fbo = 0
+        self.msaa_color_rbo = 0
+        self.msaa_depth_rbo = 0
+        self.msaa_config = None
+        self.msaa_unsupported = set()
         self.upload_stats = { "steps": 0, "seconds": 0.0, "max_seconds": 0.0,
             "mipmap_seconds": 0.0, "mipmap_max_seconds": 0.0,
             "allocation_seconds": 0.0, "allocation_max_seconds": 0.0 }
@@ -171,6 +178,15 @@ cdef class TextureLoader:
         else:
             self.compressed_formats = set()
 
+        self.max_samples = 0
+        self.msaa_unsupported = set()
+        if ((major, minor) >= (3, 0) and SDL_GL_GetCurrentContext() != NULL
+                and not renpy.uguu.gl.check_missing_functions(
+                    ("glGetIntegerv", "glRenderbufferStorageMultisample", "glBlitFramebuffer"))):
+            glGetIntegerv(GL_MAX_SAMPLES, &self.max_samples)
+            if self.max_samples < 0:
+                self.max_samples = 0
+
     def new_context(self):
         """
         Called right after the OpenGL context has been replaced, once the
@@ -187,10 +203,87 @@ cdef class TextureLoader:
         self.free_list = [ ]
         self.total_texture_size = 0
 
+        self.msaa_fbo = 0
+        self.msaa_resolve_fbo = 0
+        self.msaa_color_rbo = 0
+        self.msaa_depth_rbo = 0
+        self.msaa_config = None
+        self.msaa_unsupported = set()
+
         self.shadow_cache.clear()
         self.environment_cache.clear()
 
         self.dequeue_textures()
+
+    def free_msaa(TextureLoader self):
+        """Deletes reusable multisample renderbuffers and framebuffers when a context is current."""
+
+        if SDL_GL_GetCurrentContext() == NULL:
+            return
+
+        if self.msaa_fbo:
+            glDeleteFramebuffers(1, &self.msaa_fbo)
+            self.msaa_fbo = 0
+        if self.msaa_resolve_fbo:
+            glDeleteFramebuffers(1, &self.msaa_resolve_fbo)
+            self.msaa_resolve_fbo = 0
+        if self.msaa_color_rbo:
+            glDeleteRenderbuffers(1, &self.msaa_color_rbo)
+            self.msaa_color_rbo = 0
+        if self.msaa_depth_rbo:
+            glDeleteRenderbuffers(1, &self.msaa_depth_rbo)
+            self.msaa_depth_rbo = 0
+        self.msaa_config = None
+
+    cdef bint bind_msaa_fbo(TextureLoader self, int samples, GLenum color_format, int tw, int th, bint need_depth):
+        """Binds a reusable multisample framebuffer matching the target size and format, or returns False."""
+
+        if samples > self.max_samples:
+            samples = self.max_samples
+        if samples <= 1:
+            return False
+
+        unsupported_key = (samples, color_format, need_depth)
+        if unsupported_key in self.msaa_unsupported:
+            return False
+
+        config = (samples, color_format, tw, th, need_depth)
+        if self.msaa_config != config:
+            if not self.msaa_fbo:
+                glGenFramebuffers(1, &self.msaa_fbo)
+            if not self.msaa_color_rbo:
+                glGenRenderbuffers(1, &self.msaa_color_rbo)
+
+            self.draw.change_fbo(self.msaa_fbo)
+            glBindRenderbuffer(GL_RENDERBUFFER, self.msaa_color_rbo)
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, tw, th)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, self.msaa_color_rbo)
+
+            if need_depth:
+                if not self.msaa_depth_rbo:
+                    glGenRenderbuffers(1, &self.msaa_depth_rbo)
+                glBindRenderbuffer(GL_RENDERBUFFER, self.msaa_depth_rbo)
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, tw, th)
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.msaa_depth_rbo)
+            else:
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0)
+
+            glBindRenderbuffer(GL_RENDERBUFFER, 0)
+
+            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                renpy.display.log.write(
+                    "gl_msaa: %dx MSAA framebuffer incomplete for %dx%d target; falling back to single-sample.",
+                    samples, tw, th)
+                self.msaa_unsupported.add(unsupported_key)
+                self.draw.change_fbo(self.draw.fbo)
+                self.free_msaa()
+                return False
+
+            self.msaa_config = config
+        else:
+            self.draw.change_fbo(self.msaa_fbo)
+
+        return True
 
     def dequeue_textures(self):
         """
@@ -207,6 +300,7 @@ cdef class TextureLoader:
 
         self.shadow_cache.clear()
         self.environment_cache.clear()
+        self.free_msaa()
         cdef GLuint texnums[1]
 
         for texture_number in self.allocated:
@@ -766,11 +860,19 @@ cdef class GLTexture(GL2Model):
 
         self.allocate_texture(premultiplied, tw, th, properties, allocate)
 
+        cdef int msaa_samples = properties.get("msaa", 0)
+        cdef bint use_msaa = False
+        cdef bint attached_color = False
+        cdef GLenum msaa_format = GL_RGBA16F if self.properties["hdr"] else (
+            GL_SRGB8_ALPHA8 if properties.get("srgb", False) else RGBA8)
+        cdef GLbitfield blit_mask
+
         depth_texture = None
         complete = False
         try:
             if self.properties["hdr"]:
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, premultiplied, 0)
+                attached_color = True
                 if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
                     raise RuntimeError("GLTFScene could not create a half-float HDR framebuffer.")
             if properties.get("depth_texture", False):
@@ -778,23 +880,49 @@ cdef class GLTexture(GL2Model):
                 if depth_texture is None and properties.get("gltf_depth_required", False):
                     raise RuntimeError("GLTFScene shadows and refraction require a renderable depth texture.")
 
+            if msaa_samples > 1 and loader.max_samples > 1:
+                if not attached_color:
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, premultiplied, 0)
+                    attached_color = True
+                    if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
+                        attached_color = False
+                if attached_color:
+                    use_msaa = loader.bind_msaa_fbo(
+                        msaa_samples, msaa_format, tw, th,
+                        (depth_texture is not None) or bool(renpy.config.depth_size))
+                    if not use_msaa and not self.properties["hdr"]:
+                        draw.change_fbo(draw.fbo)
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
+                        attached_color = False
+
             glViewport(0, 0, tw, th)
             glClearColor(0.0, 0.0, 0.0, 0.0)
             clear_color_buffer(0, 0, tw, th)
-            if depth_texture is not None:
+            if depth_texture is not None or use_msaa:
                 glClear(GL_DEPTH_BUFFER_BIT)
             glEnable(GL_BLEND)
             renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
 
-            glBindTexture(GL_TEXTURE_2D, premultiplied)
-            if not self.properties["hdr"]:
-                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th)
+            if use_msaa:
+                glDisable(GL_SCISSOR_TEST)
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, loader.msaa_fbo)
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw.fbo)
+                blit_mask = GL_COLOR_BUFFER_BIT | (GL_DEPTH_BUFFER_BIT if depth_texture is not None else 0)
+                glBlitFramebuffer(0, 0, tw, th, 0, 0, tw, th, blit_mask, GL_NEAREST)
+                glBindFramebuffer(GL_FRAMEBUFFER, draw.fbo)
+                draw.current_fbo = draw.fbo
+            else:
+                glBindTexture(GL_TEXTURE_2D, premultiplied)
+                if not self.properties["hdr"]:
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th)
             self.depth_texture = depth_texture
             complete = True
         finally:
+            draw.change_fbo(draw.fbo)
             if depth_texture is not None:
                 self.detach_depth_texture()
-            if self.properties["hdr"]:
+            if attached_color:
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
             if not complete:
                 glDeleteTextures(1, &premultiplied)
@@ -815,9 +943,36 @@ cdef class GLTexture(GL2Model):
         """Refresh the private refraction scratch texture from the current HDR scene, including its depth."""
         cdef GLint viewport[4]
         cdef GLTexture depth = self.depth_texture
+        cdef TextureLoader loader = self.loader
+        cdef GL2Draw draw = loader.draw
         glGetIntegerv(GL_VIEWPORT, viewport)
         if viewport[2] != self.texture_width or viewport[3] != self.texture_height or depth is None:
             raise RuntimeError("The refraction scratch target must match the scene's drawable resolution and depth.")
+        if loader.msaa_fbo and draw.current_fbo == loader.msaa_fbo:
+            if not loader.msaa_resolve_fbo:
+                glGenFramebuffers(1, &loader.msaa_resolve_fbo)
+            prev_scissor = renpy.gl2.gl2draw.current_scissor
+            renpy.gl2.gl2draw.set_scissor(None)
+            try:
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, loader.msaa_fbo)
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, loader.msaa_resolve_fbo)
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.number, 0)
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth.number, 0)
+                glBlitFramebuffer(
+                    viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
+                    0, 0, viewport[2], viewport[3],
+                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST)
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0)
+            finally:
+                glBindFramebuffer(GL_FRAMEBUFFER, loader.msaa_fbo)
+                draw.current_fbo = loader.msaa_fbo
+                renpy.gl2.gl2draw.set_scissor(prev_scissor)
+            if mipmap:
+                glActiveTexture(GL_TEXTURE0)
+                self.mipmap_texture(self.number, self.texture_width, self.texture_height, self.properties)
+            draw.state_cache.reset()
+            return
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, self.number)
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3])
@@ -825,7 +980,7 @@ cdef class GLTexture(GL2Model):
             self.mipmap_texture(self.number, self.texture_width, self.texture_height, self.properties)
         glBindTexture(GL_TEXTURE_2D, depth.number)
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3])
-        self.loader.draw.state_cache.reset()
+        draw.state_cache.reset()
 
     def attach_depth_texture(GLTexture self, int tw, int th):
         """

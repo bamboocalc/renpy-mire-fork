@@ -14,6 +14,8 @@ OPTIONAL_FUNCTIONS = {
     "glGetProgramBinary",
     "glProgramBinary",
     "glProgramParameteri",
+    "glRenderbufferStorageMultisample",
+    "glBlitFramebuffer",
 }
 
 

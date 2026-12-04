@@ -43,7 +43,7 @@ init python:
         fragment_color = u_baked_test_color;
     """)
 
-    def assimp_integration__scene(blur=None, color=(0.25, 0.5, 0.75), glass=True, tone_mapping="reinhard", glass_blend=False, layers=0, margin=0.0):
+    def assimp_integration__scene(blur=None, color=(0.25, 0.5, 0.75), glass=True, tone_mapping="reinhard", glass_blend=False, layers=0, margin=0.0, msaa=0, mipmap=False, mode="blur"):
         """Use only redistributable fixture geometry, with the same depth-in-alpha contract as a baked-room shader."""
         baked = Transform(GLTFModel("models/material-sided.gltf", zoom=100,
             shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(*color, 0.08)),
@@ -54,8 +54,8 @@ init python:
             children.append(assimp_pbr__plane(u_material_transmission_factor=1.0, u_material_ior=1.0, **blend))
         scene = GLTFScene(assimp_alpha__camera(*children), light_color=(0, 0, 0),
             meters_per_unit=0.01, depth_output=blur is not None, tone_mapping=tone_mapping, transparency_layers=layers,
-            refraction_margin=margin)
-        return GLTFDepthOfField(scene, max_blur=blur, focus_distance=6.0) if blur is not None else scene
+            refraction_margin=margin, msaa=msaa, mipmap=mipmap)
+        return GLTFDepthOfField(scene, max_blur=blur, focus_distance=6.0, mode=mode) if blur is not None else scene
 
     renpy.register_shader("assimp_integration.distance", glsl=300, variables="""
         uniform vec4 u_gltf_output_region;
@@ -273,6 +273,11 @@ init python:
                 if abs(left[3] - right[3]) > 2 or any(abs(c * left[3] - d * right[3]) > 2 * 255 for c, d in zip(left[:3], right[:3])):
                     return False
         return True
+
+    def assimp_integration__partial_alpha(displayable):
+        """Count partially covered edge pixels without leaking an unpicklable Surface into store."""
+        surface = renpy.render_to_surface(displayable, 400, 300)
+        return sum(1 for y in range(surface.get_height()) for x in range(surface.get_width()) if 10 < surface.get_at((x, y))[3] < 245)
 
     renpy.register_shader("assimp_pbr.missing_uniform", variables="""
         uniform float u_assimp_pbr_missing;
@@ -1724,6 +1729,37 @@ testsuite assimp_integration:
         $ _integrated_dof = GLTFDepthOfField(_integrated_scene, focus_distance=6.0 if focused else 1.0, focus_range=0.2, max_blur=12)
         $ _integrated_pixel = assimp_alpha__pixels(_integrated_dof, ((200, 150),))[0]
         assert eval (max(_integrated_pixel[0], _integrated_pixel[2]) > 180 and min(_integrated_pixel[0], _integrated_pixel[2]) < 3 if focused else min(_integrated_pixel[0], _integrated_pixel[2]) > 30)
+
+    testcase msaa_and_mipmap:
+        description "GLTFScene MSAA resolves oblique edges smoothly and preserves glass transmission and depth output."
+
+        $ _msaa_glass = assimp_integration__scene(blur=0, glass=True, tone_mapping=None, msaa=4, mipmap=True)
+        $ _msaa_pixel = assimp_alpha__pixels(_msaa_glass, ((200, 150),))[0]
+        assert eval assimp_alpha__close(_msaa_pixel, (64, 128, 191, 255))
+        $ _msaa_dist = assimp_alpha__pixels(Transform(_msaa_glass.child, shader="assimp_integration.distance"), ((200, 150),))[0]
+        assert eval abs(_msaa_dist[0] - 127) <= 2
+        $ _msaa_card = Transform(GLTFModel("models/material-sided.gltf", zoom=100, shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(1.0, 1.0, 1.0, 1.0)), xpos=200, ypos=150, zrotate=20)
+        $ _msaa_cam = assimp_alpha__camera(_msaa_card)
+        $ _msaa_partial_off = assimp_integration__partial_alpha(GLTFScene(_msaa_cam, light_color=(0, 0, 0), tone_mapping=None, msaa=0))
+        $ _msaa_partial_on = assimp_integration__partial_alpha(GLTFScene(_msaa_cam, light_color=(0, 0, 0), tone_mapping=None, msaa=4))
+        assert eval (_msaa_partial_on > _msaa_partial_off if renpy.display.draw.texture_loader.max_samples >= 4 else True)
+
+    testcase painterly_focus:
+        parameter focused = [False, True]
+        description "Painterly DoF keeps the focal plane sharp, preserves zero-blur identity, and filters out-of-focus regions cleanly."
+
+        $ _pnt_plain = assimp_shadow__sample(assimp_integration__scene(tone_mapping=None, msaa=4, mipmap=True), 0)
+        $ _pnt_zero = assimp_shadow__sample(assimp_integration__scene(blur=0, tone_mapping=None, msaa=4, mipmap=True, mode="painterly"), 0)
+        assert eval _pnt_plain["hash"] == _pnt_zero["hash"]
+        $ _pnt_solid = assimp_alpha__pixels(assimp_integration__scene(blur=12, tone_mapping=None, msaa=4, mipmap=True, mode="painterly"), ((200, 150),))[0]
+        assert eval assimp_alpha__close(_pnt_solid, (64, 128, 191, 255))
+        $ _pnt_bg = Transform(GLTFModel("models/material-refraction-checker.gltf", shader="renpy.gltf.pbr", zoom=200), xpos=200, ypos=150, zpos=-100)
+        $ _pnt_scene = GLTFScene(assimp_alpha__camera(_pnt_bg), light_color=(0, 0, 0), depth_output=True, meters_per_unit=0.01, msaa=4, mipmap=True)
+        $ _pnt_sharp_hash = assimp_shadow__sample(GLTFDepthOfField(_pnt_scene, focus_distance=6.0, focus_range=0.2, max_blur=0, mode="painterly"), 0)["hash"]
+        $ _pnt_dof = GLTFDepthOfField(_pnt_scene, focus_distance=6.0 if focused else 1.0, focus_range=0.2, max_blur=16, mode="painterly")
+        $ _pnt_pixel = assimp_alpha__pixels(_pnt_dof, ((200, 150),))[0]
+        $ _pnt_hash = assimp_shadow__sample(_pnt_dof, 0)["hash"]
+        assert eval (max(_pnt_pixel[0], _pnt_pixel[2]) > 180 and min(_pnt_pixel[0], _pnt_pixel[2]) < 3 and _pnt_hash == _pnt_sharp_hash if focused else _pnt_pixel[3] == 255 and _pnt_hash != _pnt_sharp_hash)
 
     testcase save_load:
         description "A saved baked/PBR/DoF graph reconstructs its depth targets and restores the rendered image."

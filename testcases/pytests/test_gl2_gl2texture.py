@@ -188,6 +188,7 @@ def test_texture_loader_init_es32_hdr_and_anisotropy_guards():
     assert loader.hdr_targets is False
     assert loader.srgb_textures is True
     assert loader.max_anisotropy == 1.0
+    assert loader.max_samples == 0
 
     draw.gl_extensions = {"GL_EXT_color_buffer_half_float"}
     loader.init()

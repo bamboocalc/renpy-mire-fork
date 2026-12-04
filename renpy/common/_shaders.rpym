@@ -1285,6 +1285,87 @@ init python:
         fragment_color = gltf_scene_output(color / weight, u_gltf_exposure, u_gltf_tone_mapping);
     """ + _gltf_guard_fragment)
 
+    renpy.register_shader("renpy.gltf.dof_painterly", glsl=300, variables="""
+        uniform highp sampler2D tex0;
+        uniform vec2 res0;
+        uniform vec3 u_gltf_dof_focus;
+        uniform float u_gltf_exposure;
+        uniform float u_gltf_tone_mapping;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """ + _gltf_guard_variables, vertex_200="""
+        v__uv = a_tex_coord;
+    """ + _gltf_guard_vertex, fragment_functions=_gltf_output_functions, fragment_200="""
+        float l__distance = gltf_scene_distance(v__uv);
+        float l__defocus = clamp(abs(l__distance - u_gltf_dof_focus.x) / u_gltf_dof_focus.y, 0.0, 1.0);
+        float l__radius = l__defocus * u_gltf_dof_focus.z;
+        vec4 l__center = texture(tex0, v__uv);
+        vec4 l__out = l__center;
+
+        // Ignore subpixel defocus (including depth24 reconstruction noise) and empty background pixels.
+        if (l__radius > 0.25 && max(l__center.a, max(l__center.r, max(l__center.g, l__center.b))) > 0.0001) {
+            vec2 l__inv_res = 1.0 / max(res0, vec2(1.0));
+            vec2 l__uv_min = 0.5 * l__inv_res;
+            vec2 l__uv_max = vec2(1.0) - l__uv_min;
+            float l__hex_r = l__radius * 0.85;
+            vec2 l__hex_d = vec2(l__hex_r) * l__inv_res;
+
+            // Keep mip pre-blur tight near foreground silhouettes so sharp closer surfaces do not bleed.
+            float l__min_fg = 1.0;
+            for (int l__j = 0; l__j < 6; ++l__j) {
+                float l__a = float(l__j) * 1.0471975512;
+                vec2 l__duv = clamp(v__uv + vec2(cos(l__a), sin(l__a)) * l__hex_d, l__uv_min, l__uv_max);
+                if (gltf_scene_distance(l__duv) + u_gltf_dof_focus.y * 0.25 < l__distance) {
+                    l__min_fg = 0.0;
+                }
+            }
+
+            float l__pre_lod = clamp(log2(max(0.5 * l__hex_r * 1.45, 1.0)), 0.0, 1.85) * l__min_fg;
+            vec4 l__c_tap = textureLod(tex0, v__uv, l__pre_lod);
+            vec4 l__dilate = l__c_tap;
+            vec4 l__blur_sum = l__c_tap * 1.4;
+            float l__blur_w = 1.4;
+
+            // 18-tap filled hexagonal lattice (Skyward Sword Wii TEV per-channel dilation + smooth blur pass).
+            for (int l__i = 0; l__i < 18; ++l__i) {
+                float l__ang;
+                float l__rr;
+                float l__gw;
+                if (l__i < 6) {
+                    l__ang = float(l__i) * 1.0471975512;
+                    l__rr = 0.5;
+                    l__gw = 1.1;
+                } else if (l__i < 12) {
+                    l__ang = float(l__i - 6) * 1.0471975512;
+                    l__rr = 1.0;
+                    l__gw = 0.65;
+                } else {
+                    l__ang = float(l__i - 12) * 1.0471975512 + 0.5235987756;
+                    l__rr = 0.8660254;
+                    l__gw = 0.75;
+                }
+
+                vec2 l__uv = clamp(v__uv + vec2(cos(l__ang), sin(l__ang)) * l__hex_d * l__rr, l__uv_min, l__uv_max);
+                if (gltf_scene_distance(l__uv) + u_gltf_dof_focus.y * 0.25 < l__distance) continue;
+
+                vec4 l__tap = textureLod(tex0, l__uv, l__pre_lod);
+                l__blur_sum += l__tap * l__gw;
+                l__blur_w += l__gw;
+
+                vec4 l__gt = max(sign(l__tap - l__dilate), vec4(0.0));
+                l__dilate += (l__tap - l__dilate) * l__gt;
+            }
+
+            vec4 l__blur = l__blur_sum / max(l__blur_w, 0.0001);
+            float l__brush_t = smoothstep(1.5, 8.0, l__radius) * 0.72;
+            vec4 l__painted = mix(l__blur, l__dilate, l__brush_t);
+            l__painted.a = l__blur.a;
+            float l__blend = smoothstep(0.25, 2.5, l__radius);
+            l__out = mix(l__center, l__painted, l__blend);
+        }
+        fragment_color = gltf_scene_output(l__out, u_gltf_exposure, u_gltf_tone_mapping);
+    """ + _gltf_guard_fragment)
+
     renpy.register_shader("renpy.gltf.output", glsl=300, variables="""
         uniform highp sampler2D tex0;
         uniform float u_gltf_exposure;
