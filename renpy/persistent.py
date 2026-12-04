@@ -441,8 +441,8 @@ def check_update_task(*, background=True):
             yield from update_task(background=background)
         return
 
-    yield from update_task(background=background)
-    renpy.exports.restart_interaction()
+    if (yield from update_task(background=background)):
+        renpy.exports.restart_interaction()
 
 
 def update(force_save=False):
@@ -451,7 +451,7 @@ def update(force_save=False):
     persistent_mtime, and merges it into the persistent object.
     """
 
-    return renpy.asynctask.run_sync(update_task(force_save, background=False))
+    renpy.asynctask.run_sync(update_task(force_save, background=False))
 
 
 def update_task(force_save=False, *, background=True):
@@ -472,7 +472,7 @@ def update_task(force_save=False, *, background=True):
 
     # The disk lock is busy; pending_save and the unconsumed data make the next interaction retry.
     if pairs is None:
-        return
+        return False
 
     pairs.sort(key=lambda a: a[0])
 
@@ -497,6 +497,8 @@ def update_task(force_save=False, *, background=True):
         yield
         yield from save_task(background=background)
 
+    return True
+
 
 should_save_persistent = True
 
@@ -513,13 +515,15 @@ def save():
 
 
 def _background_save_completed(write):
-    global persistent_mtime
+    global persistent_mtime, pending_save
 
-    if write.exception() is None:
+    if not write.cancelled() and write.exception() is None:
         mtime = write.result()
         if mtime is not None:
             with renpy.savelocation.disk_lock:
                 persistent_mtime = max(persistent_mtime, mtime)
+    else:
+        pending_save = True
 
 
 def save_task(*, background=True):

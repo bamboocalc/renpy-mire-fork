@@ -293,8 +293,6 @@ cdef class Biquad(AudioFilter):
         if self.prepared:
             return
 
-        self.prepared = True
-
         # The provided variables.
         Fs = samplerate
         f0 = self.frequency
@@ -402,6 +400,8 @@ cdef class Biquad(AudioFilter):
 
         self.cy1 = a1 / a0
         self.cy2 = a2 / a0
+
+        self.prepared = True
 
 
     cdef SampleBuffer *apply(self, SampleBuffer *samples) noexcept nogil:
@@ -610,6 +610,8 @@ cdef class Crossfade(AudioFilter):
 
     cdef int duration_samples
     cdef int complete_samples
+    cdef public bint prepared
+    cdef public bint started
 
     def __init__(self, filter1, filter2, duration=0.05):
 
@@ -620,15 +622,21 @@ cdef class Crossfade(AudioFilter):
 
         self.duration_samples = 0
         self.complete_samples = 0
+        self.prepared = False
+        self.started = False
 
     def __reduce__(self):
         return (Crossfade, (self.filter1, self.filter2, self.duration))
 
     def prepare(self, int samplerate):
+        if self.prepared:
+            return
+
         self.filter1.prepare(samplerate)
         self.filter2.prepare(samplerate)
 
         self.duration_samples = int(self.duration * samplerate)
+        self.prepared = True
 
     def audible(self):
         """
@@ -636,11 +644,14 @@ cdef class Crossfade(AudioFilter):
         """
 
         # A fade that renpysound never prepared, as on web, counts as complete.
-        if self.complete_samples >= self.duration_samples:
+        if not self.prepared:
             return self.filter2
 
-        if not self.complete_samples:
+        if not self.started:
             return self.filter1
+
+        if self.complete_samples >= self.duration_samples:
+            return self.filter2
 
         return self
 
@@ -656,6 +667,8 @@ cdef class Crossfade(AudioFilter):
 
         # Shortcut things if the fade is complete.
         if self.complete_samples >= self.duration_samples:
+            if samples.length > 0:
+                self.started = True
             return result2
 
         result1 = self.filter1.apply(samples)
@@ -673,6 +686,9 @@ cdef class Crossfade(AudioFilter):
 
             if self.complete_samples < self.duration_samples:
                 self.complete_samples += 1
+
+        if samples.length > 0:
+            self.started = True
 
         free_buffer(result1)
         free_buffer(result2)

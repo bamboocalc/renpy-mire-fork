@@ -493,13 +493,30 @@ def listdirfiles(common=True, game=True):
 def list_image_filenames():
     """Include the logical names of renamed files when scanning for automatic images."""
     filenames = renpy.exports.list_files()
-    present = {name.lower(): name for name in filenames}
-    for source, target in renpy.config.renamed_files.items():
-        target = target.lower()
-        if source not in present and target in present:
-            # An appended extension preserves the source's case and its position in the scan order.
-            before_extension = os.path.splitext(present[target])[0]
-            filenames.append(before_extension if before_extension.lower() == source else source)
+    present = {unicodedata.normalize("NFC", name.lower()): name for name in filenames}
+    renamed = {unicodedata.normalize("NFC", k.lower()): v for k, v in renpy.config.renamed_files.items()}
+    for source_orig, target in renpy.config.renamed_files.items():
+        source = unicodedata.normalize("NFC", source_orig.lower())
+        if source in present:
+            continue
+        seen = {source}
+        cur = unicodedata.normalize("NFC", target.lower())
+        while cur not in present and cur in renamed and cur not in seen:
+            seen.add(cur)
+            cur = unicodedata.normalize("NFC", renamed[cur].lower())
+        if cur in present:
+            actual = present[cur]
+            # Preserve the target's real directory/stem case when renaming only appends or swaps extensions.
+            before_extension = os.path.splitext(actual)[0]
+            if unicodedata.normalize("NFC", before_extension.lower()) == source:
+                filenames.append(before_extension)
+            else:
+                src_dir, src_base = os.path.split(source_orig)
+                act_dir, _ = os.path.split(actual)
+                if src_dir and unicodedata.normalize("NFC", act_dir.lower()) == unicodedata.normalize("NFC", src_dir.lower()):
+                    filenames.append(f"{act_dir}/{src_base}")
+                else:
+                    filenames.append(source_orig)
     return sorted(filenames)
 
 
@@ -515,9 +532,10 @@ def load_core(name):
     Returns an open python file object of the given type.
     """
 
-    name = lower_map.get(unicodedata.normalize("NFC", name.lower()), name)
+    lower_name = unicodedata.normalize("NFC", name.lower())
+    name = lower_map.get(lower_name, name)
 
-    if renamed := renpy.config.renamed_files.get(name.lower()):
+    if renamed := renpy.config.renamed_files.get(lower_name):
         return load_core(renamed)
 
     for i in file_open_callbacks:
@@ -777,12 +795,13 @@ def loadable_core(name):
     Returns True if the name is loadable with load, False if it is not.
     """
 
-    name = lower_map.get(unicodedata.normalize("NFC", name.lower()), name)
+    lower_name = unicodedata.normalize("NFC", name.lower())
+    name = lower_map.get(lower_name, name)
 
     if name in loadable_cache:
         return loadable_cache[name]
 
-    if renamed := renpy.config.renamed_files.get(name.lower()):
+    if renamed := renpy.config.renamed_files.get(lower_name):
         return loadable_core(renamed)
 
     try:

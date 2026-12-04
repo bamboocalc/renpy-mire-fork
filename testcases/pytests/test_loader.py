@@ -126,6 +126,22 @@ def test_image_scan_lists_renamed_sources_when_their_targets_are_present(mocker)
     assert loader.list_image_filenames() == ["images/Kept.png", "images/Packed.png", "images/Packed.png.qoi"]
 
 
+def test_image_scan_handles_chained_renames_mixed_case_dirs_and_nfd(mocker):
+    """list_image_filenames resolves chained renames, preserves mixed-case dir swaps, and matches NFD/NFC."""
+    names = ["Images/Hero.qoi", "images/cafe\u0301.png.qoi", "images/final.qoi"]
+    mocker.patch.object(renpy.exports, "list_files", return_value=names)
+    mocker.patch.object(renpy.config, "renamed_files", {
+        "images/hero.png": "images/hero.qoi",
+        "images/caf\u00e9.png": "images/caf\u00e9.png.qoi",
+        "images/start.png": "images/mid.webp",
+        "images/mid.webp": "images/final.qoi",
+    })
+    scanned = loader.list_image_filenames()
+    assert "Images/hero.png" in scanned
+    assert "images/cafe\u0301.png" in scanned
+    assert "images/start.png" in scanned
+
+
 ################################################################################
 # Search prefixes
 ################################################################################

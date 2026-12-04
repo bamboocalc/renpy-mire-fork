@@ -216,3 +216,43 @@ def test_sprite_manager_clears_dead_child_and_sorts_zorder(mocker):
 
     assert manager.dead_child is False
     assert manager.children == [front, back]
+
+
+def test_sprite_manager_clears_cache_render_on_error_and_drops_map_on_load(mocker):
+    """An exception mid-render still clears cache.render, and pickle/load drops stale id() displayable_map."""
+    import pickle
+
+    manager = SpriteManager(ignore_time=True)
+    first = manager.create(Null())
+    second = manager.create(Null())
+    calls = 0
+
+    def fail_second(d, w, h, st, at):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("boom")
+        return renpy.display.render.Render(1, 1)
+
+    mocker.patch("renpy.display.particle.render", side_effect=fail_second)
+    with pytest.raises(RuntimeError, match="boom"):
+        manager.render(100, 100, 0.0, 0.0)
+
+    assert first.cache.render is None
+    assert second.cache.render is None
+
+    restored = pickle.loads(pickle.dumps(manager))
+    assert restored.displayable_map == {}
+
+
+def test_sprite_manager_event_tracks_animation_timebase(mocker):
+    """When animation=True, SpriteManager.event aligns st with the at timebase used in render()."""
+    mocker.patch("renpy.display.particle.render", return_value=renpy.display.render.Render(1, 1))
+    manager = SpriteManager(animation=True)
+    rec = Recorder()
+    sprite = manager.create(rec)
+    sprite.events = True
+
+    manager.render(100, 100, 1.0, 11.0)
+    manager.event("click", 0, 0, 1.5)
+    assert sprite.cache.child_copy.seen == [("click", pytest.approx(0.5))]

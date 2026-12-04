@@ -148,12 +148,11 @@ class Sprite(renpy.object.Object):
         Changes the Displayable associated with this sprite to `d`.
         """
 
+        d = renpy.easy.displayable(d)
         id_d = id(d)
 
         sc = self.manager.displayable_map.get(id_d, None)
         if sc is None:
-            d = renpy.easy.displayable(d)
-
             sc = SpriteCache()
             sc.render = None
             sc.child = d
@@ -190,6 +189,12 @@ class SpriteManager(renpy.display.displayable.Displayable):
     """
 
     animation = False
+    nosave = ["displayable_map", "_time_offset"]
+    _time_offset = 0.0
+
+    def after_setstate(self):
+        self.displayable_map = {}
+        self._time_offset = 0.0
 
     def __init__(self, update=None, event=None, predict=None, ignore_time=False, animation=True, **properties):
         """
@@ -316,7 +321,10 @@ class SpriteManager(renpy.display.displayable.Displayable):
 
     def render(self, width, height, st, at):
         if self.animation:
+            self._time_offset = at - st
             st = at
+        else:
+            self._time_offset = 0.0
 
         self.width = width
         self.height = height
@@ -343,44 +351,48 @@ class SpriteManager(renpy.display.displayable.Displayable):
 
         events = False
 
-        for i in self.children:
-            events |= i.events
+        try:
+            for i in self.children:
+                events |= i.events
 
-            cache = i.cache
-            r = i.cache.render
-            if cache.render is None:
-                if cache.st is None:
-                    cache.st = st
+                cache = i.cache
+                r = i.cache.render
+                if cache.render is None:
+                    if cache.st is None:
+                        cache.st = st
 
-                cst = st - cache.st
+                    cst = st - cache.st
 
-                cache.render = r = render(cache.child_copy, width, height, cst, cst)
-                cache.fast = (
-                    (r.forward is None)
-                    and (not r.mesh)
-                    and (not r.uniforms)
-                    and (not r.shaders)
-                    and (not r.properties)
-                    and (not r.xclipping)
-                    and not (r.yclipping)
-                )
-                rv.depends_on(r)
+                    cache.render = r = render(cache.child_copy, width, height, cst, cst)
+                    cache.fast = (
+                        (r.forward is None)
+                        and (not r.mesh)
+                        and (not r.uniforms)
+                        and (not r.shaders)
+                        and (not r.properties)
+                        and (not r.xclipping)
+                        and not (r.yclipping)
+                    )
+                    rv.depends_on(r)
 
-                caches.append(cache)
+                    caches.append(cache)
 
-            if cache.fast:
-                for child, xo, yo, _focus, _main in r.children:
-                    rv.children.append((child, xo + i.x, yo + i.y, False, False))
+                if cache.fast:
+                    for child, xo, yo, _focus, _main in r.children:
+                        rv.children.append((child, xo + i.x, yo + i.y, False, False))
 
-            else:
-                rv.subpixel_blit(r, (i.x, i.y))
-
-        for i in caches:
-            i.render = None
+                else:
+                    rv.subpixel_blit(r, (i.x, i.y))
+        finally:
+            for i in caches:
+                i.render = None
 
         return rv
 
     def event(self, ev, x, y, st):
+        if self.animation:
+            st = st + self._time_offset
+
         for i in range(len(self.children) - 1, -1, -1):
             s = self.children[i]
 
@@ -404,6 +416,8 @@ class SpriteManager(renpy.display.displayable.Displayable):
                 for i in pl:
                     i = renpy.easy.displayable(i)
                     rv.append(i)
+        except renpy.game.CONTROL_EXCEPTIONS:
+            raise
         except Exception:
             pass
 

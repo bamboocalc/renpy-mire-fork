@@ -225,7 +225,7 @@ class MusicContext(renpy.revertable.RevertableObject):
         rv = MusicContext()
         rv.__dict__.update(self.__dict__)
 
-        self.audio_filter = self.raw_audio_filter
+        rv.audio_filter = rv.raw_audio_filter
 
         return rv
 
@@ -651,11 +651,12 @@ class Channel(object):
         if not self.queue:
             # Re-loop:
             if self.loop:
+                af = self._active_audio_filter()
                 for i in self.loop:
                     if topq is not None:
-                        newq = QueueEntry(i, 0, topq.tight, True, topq.relative_volume, self.context.audio_filter)
+                        newq = QueueEntry(i, 0, topq.tight, True, topq.relative_volume, af)
                     else:
-                        newq = QueueEntry(i, 0, False, True, 1.0, self.context.audio_filter)
+                        newq = QueueEntry(i, 0, False, True, 1.0, af)
 
                     self.queue.append(newq)
             # Try callback:
@@ -767,6 +768,19 @@ class Channel(object):
             renpysound.dequeue(self.number, True)
             renpysound.stop(self.number)
 
+    def _active_audio_filter(self):
+        af = self.context.audio_filter
+        if (
+            self.context.raw_audio_filter is None
+            and isinstance(af, renpy.audio.filter.Crossfade)
+            and af.audible() is af.filter2
+        ):
+            self.context.audio_filter = None
+            if self.audio_filter is af:
+                self.audio_filter = None
+            return None
+        return af
+
     def set_audio_filter(self, audio_filter, replace=False, duration=0.016):
         """
         Sets the audio filter being applied to this channel to `audio_filter`.
@@ -777,7 +791,13 @@ class Channel(object):
             old_audio_filter = self.audio_filter
 
             # Filters hold audio state, so an unchanged one keeps running and a changed one gets a private copy.
-            if repr(audio_filter) == repr(self.raw_audio_filter):
+            same_filter = repr(audio_filter) == repr(self.raw_audio_filter)
+            if same_filter and (
+                not isinstance(old_audio_filter, renpy.audio.filter.Crossfade)
+                or old_audio_filter.started
+                or not old_audio_filter.prepared
+                or old_audio_filter.duration == duration
+            ):
                 audio_filter = self.raw_audio_filter
                 new_audio_filter = old_audio_filter
 
@@ -786,11 +806,18 @@ class Channel(object):
                     new_audio_filter = None
             else:
                 audio_filter = copy.deepcopy(audio_filter)
-                new_audio_filter = renpy.audio.filter.Crossfade(
-                    old_audio_filter.audible() if old_audio_filter else renpy.audio.filter.Null(),
-                    audio_filter or renpy.audio.filter.Null(),
-                    duration,
-                )
+                if audio_filter is None and replace and duration <= 0:
+                    new_audio_filter = None
+                else:
+                    new_audio_filter = renpy.audio.filter.Crossfade(
+                        old_audio_filter.audible() if old_audio_filter else renpy.audio.filter.Null(),
+                        audio_filter or renpy.audio.filter.Null(),
+                        duration,
+                    )
+
+            # Prepare and install before committing state so a failing filter never bricks the channel.
+            if pcm_ok:
+                renpysound.replace_audio_filter(self.number, new_audio_filter, 1 if replace else 0)
 
             self.context.raw_audio_filter = audio_filter
             self.context.audio_filter = new_audio_filter
@@ -799,15 +826,6 @@ class Channel(object):
 
             for q in self.queue:
                 q.audio_filter = new_audio_filter
-
-            # Without audio the sample rate is 0, which filters cannot prepare for.
-            if not pcm_ok:
-                return
-
-            if replace:
-                renpysound.replace_audio_filter(self.number, new_audio_filter, 1)
-            else:
-                renpysound.replace_audio_filter(self.number, new_audio_filter, 0)
 
     def enqueue(
         self, filenames, loop=True, synchro_start=None, fadein=0, tight=None, loop_only=False, relative_volume=1.0
@@ -832,8 +850,9 @@ class Channel(object):
 
                 self.keep_queue += 1
 
+                af = self._active_audio_filter()
                 for filename in filenames:
-                    qe = QueueEntry(filename, fadein, tight, False, relative_volume, self.context.audio_filter)
+                    qe = QueueEntry(filename, fadein, tight, False, relative_volume, af)
                     self.queue.append(qe)
 
                     # Only fade the first thing in.
@@ -945,16 +964,13 @@ class Channel(object):
         if not pcm_ok:
             return None
 
-        # The read releases the GIL; the lock keeps the periodic thread from freeing the stream.
-        with lock:
-            return renpysound.read_video(self.number)
+        return renpysound.read_video(self.number)
 
     def read_video_yuv(self):
         if not pcm_ok:
             return None
 
-        with lock:
-            return renpysound.read_video_yuv(self.number)
+        return renpysound.read_video_yuv(self.number)
 
     def video_ready(self):
         if not pcm_ok:

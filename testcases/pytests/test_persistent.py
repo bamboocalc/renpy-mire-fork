@@ -237,6 +237,37 @@ def test_task_save_queues_without_waiting_for_disk(mocker, location, encoding):
     assert persistent.persistent_mtime == 9
 
 
+def test_failed_background_save_restores_pending_save(mocker, location, encoding):
+    """If a background persistent write fails, pending_save is restored so a later interaction retries."""
+    future = Future()
+    mocker.patch.object(location, "save_persistent", return_value=future)
+
+    renpy.asynctask.run_sync(persistent.save_task())
+    assert not persistent.pending_save
+
+    future.set_exception(OSError("disk full"))
+    assert persistent.pending_save is True
+    assert persistent.persistent_mtime == 0
+
+
+def test_check_update_skips_restart_when_update_hits_busy_disk(mocker, location, game_persistent, encoding):
+    """If disk_lock becomes busy during update_task's yield, check_update_task must not restart interaction."""
+    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    restart = mocker.patch.object(renpy.exports, "restart_interaction")
+    orig_load = location.load_persistent
+
+    def busy_on_consume(*, consume=False, blocking=True):
+        if consume and not blocking:
+            return None
+        return orig_load(consume=consume, blocking=blocking)
+
+    mocker.patch.object(location, "load_persistent", side_effect=busy_on_consume)
+    renpy.asynctask.run_sync(persistent.check_update_task(background=True))
+
+    restart.assert_not_called()
+    assert persistent.persistent_mtime == 0
+
+
 def test_completed_background_write_mtime_is_not_overwritten_by_update(mocker, location):
     """
     When a background write completes while update_task is merging, its result becomes persistent_mtime.

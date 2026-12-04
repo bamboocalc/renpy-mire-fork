@@ -381,3 +381,59 @@ def test_filter_settings_from_script_lists_can_be_copied(apply_filter, new_chann
     channel.set_audio_filter(audio_filter.Delay(delays), replace=True, duration=0)
 
     assert play(apply_filter, channel, [1.0] * 100)[40:42] == [1.0, 0.0]
+
+
+@pytest.mark.parametrize("last", [0.5, 0.25], ids=["same", "changed"])
+def test_queued_zero_duration_filter_keeps_playing_filter_audible(apply_filter, new_channel, last):
+    """A queued replace=False, duration=0 filter hasn't played yet, so replacing it still fades from the playing filter."""
+    channel = new_channel()
+    channel.set_audio_filter(audio_filter.Multiply(0.0), replace=True, duration=0)
+    play(apply_filter, channel, [1.0] * 20)
+    channel.set_audio_filter(audio_filter.Multiply(0.5), replace=False, duration=0)
+
+    channel.set_audio_filter(audio_filter.Multiply(last), replace=True, duration=0.1)
+
+    assert play(apply_filter, channel, [1.0] * 20)[0] == pytest.approx(0.0)
+
+
+def test_failing_audio_filter_leaves_channel_intact(apply_filter, new_channel):
+    """A filter whose prepare() raises must not overwrite the channel's working filter or context."""
+    channel = new_channel()
+    channel.set_audio_filter(audio_filter.Multiply(0.5), replace=True, duration=0)
+    play(apply_filter, channel, [1.0] * 20)
+    prev_filter = channel.audio_filter
+
+    with pytest.raises(ValueError):
+        channel.set_audio_filter(audio_filter.Delay([-0.5, 0.2]), replace=True, duration=0.1)
+
+    assert channel.audio_filter is prev_filter
+    assert channel.context.audio_filter is prev_filter
+    assert play(apply_filter, channel, [1.0] * 20)[0] == pytest.approx(0.5)
+
+
+def test_music_context_copy_and_completed_clear_drop_crossfade(apply_filter, new_channel):
+    """MusicContext.copy mutates the copy (not self), and finished clear fades drop Crossfade on enqueue."""
+    ctx = audio.MusicContext()
+    live = audio_filter.Crossfade(audio_filter.Null(), audio_filter.Multiply(0.5), 0.1)
+    ctx.audio_filter = live
+    ctx.raw_audio_filter = audio_filter.Multiply(0.5)
+    copied = ctx.copy()
+    assert ctx.audio_filter is live
+    assert copied.audio_filter is copied.raw_audio_filter
+
+    channel = new_channel()
+    channel.set_audio_filter(audio_filter.Multiply(0.0), replace=True, duration=0)
+    play(apply_filter, channel, [1.0] * 20)
+    channel.set_audio_filter(None, replace=True, duration=0.1)
+    play(apply_filter, channel, [1.0] * 400)
+    assert channel._active_audio_filter() is None
+    assert channel.context.audio_filter is None
+
+
+def test_biquad_prepare_zero_rate_stays_unprepared(apply_filter):
+    """Biquad.prepare(0) must not mark the filter prepared before dividing by samplerate."""
+    flt = audio_filter.Highpass(100)
+    with pytest.raises(ZeroDivisionError):
+        flt.prepare(0)
+    out = apply(apply_filter, flt, tone(20))
+    assert any(abs(x) > 1e-4 for x in out)
