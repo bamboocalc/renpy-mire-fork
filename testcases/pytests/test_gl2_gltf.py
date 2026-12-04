@@ -485,3 +485,37 @@ def test_shadow_atlas_skips_mesh_bounds_without_shadow_cameras(mocker, enabled, 
     lights = [(gltf.GLTFLight("directional"), (0, 0, 0), (0, 0, -1))] if shadow_light else []
     gltf.shadow_uniforms([(None, None, None, None, {}, {})] * 3, lights, 512, 0.0, 0.01, enabled, False)
     assert not corners.called
+
+
+def test_glass_layer_pins_depth_sampler_wrap_and_nearest():
+    """Peel depth samplers must keep CLAMP_TO_EDGE and NEAREST even when the mesh overrides wrap/scaling."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    identity = Matrix.identity()
+    source = Render(10, 10)
+    source.mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    opaque = Render(10, 10)
+    props = {
+        "texture_wrap_gltf_glass_opaque": (renpy.uguu.GL_REPEAT, renpy.uguu.GL_REPEAT),
+        "texture_scaling_gltf_glass_opaque": (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR),
+    }
+    record = (source, identity, identity, identity, {}, props)
+    plan = {"jobs": [(identity, (0.0, 0.0, 1.0), 10.0, False)], "columns": 1, "rows": 1, "size": 16}
+    layer = gltf.glass_layer([record], plan, opaque, opaque, 1.0)
+    mesh_render = layer.children[0][0]
+    clamp = (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE)
+    nearest = (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST)
+    assert mesh_render.properties["texture_wrap_gltf_glass_opaque"] == clamp
+    assert mesh_render.properties["texture_scaling_gltf_glass_opaque"] == nearest
+    assert mesh_render.properties["texture_wrap_gltf_glass_previous"] == clamp
+    assert mesh_render.properties["texture_scaling_gltf_glass_previous"] == nearest
+
+
+def test_casts_reveal_shadow_skips_unrevealed_masked_and_blended_casters():
+    """Unrevealed progressive masked/blended/transmissive casters must not cast phantom shadows."""
+    assert gltf._casts_reveal_shadow({"u_material_gltf_alphamode": 0.0, "u_gltf_texture_reveal": 0.0}) is True
+    assert gltf._casts_reveal_shadow({"u_material_gltf_alphamode": 1.0, "u_gltf_texture_reveal": 0.0}) is False
+    assert gltf._casts_reveal_shadow({"u_material_gltf_alphamode": 1.0, "u_gltf_texture_reveal": 0.5}) is True
+    assert gltf._casts_reveal_shadow({"u_material_gltf_alphamode": 2.0, "u_gltf_texture_reveal": 0.0}) is False
+    assert gltf._casts_reveal_shadow({"u_material_transmission_factor": 0.8, "u_gltf_texture_reveal": 0.0}) is False
+    assert gltf._casts_reveal_shadow({"u_material_transmission_factor": 0.8, "u_gltf_texture_reveal": 1.0}) is True

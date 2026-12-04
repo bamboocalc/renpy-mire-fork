@@ -496,3 +496,291 @@ def test_masked_button_mesh_is_scanned_once():
 
     assert _make_perspective_root(scene).focus_at_point(400, 300, None) == (button, None, None)
     assert mesh.calls == 1
+
+
+def _make_grid_mesh3(cols, rows, tracked=True):
+    """Builds a 2*cols*rows triangle Mesh3 grid spanning [-100, 100] x [-100, 100] with varying Z."""
+    from renpy.gl2.gl2mesh import SOLID_LAYOUT
+
+    verts = []
+    for r in range(rows + 1):
+        for c in range(cols + 1):
+            x = -100.0 + 200.0 * c / cols
+            y = -100.0 + 200.0 * r / rows
+            z = 10.0 * ((r + c) % 3 - 1)
+            verts.extend((x, y, z))
+    tris = []
+    for r in range(rows):
+        for c in range(cols):
+            i0 = r * (cols + 1) + c
+            i1 = i0 + 1
+            i2 = i0 + (cols + 1)
+            i3 = i2 + 1
+            tris.extend((i0, i1, i3, i0, i3, i2))
+
+    mesh = Mesh3(SOLID_LAYOUT, (cols + 1) * (rows + 1), len(tris) // 3)
+    mesh.set_geometry_data(verts)
+    mesh.set_triangle_data(tris)
+    mesh.bounds = (-100.0, -100.0, -10.0, 100.0, 100.0, 10.0)
+    if not tracked:
+        mesh.point_version = 0
+    return mesh
+
+
+def test_mesh3_bvh_matches_linear_scan_and_rebuilds_on_edit():
+    """The lazy Mesh3 BVH matches linear scan across hits, misses, culling, max_z, and geometry updates."""
+    w, h = 800, 600
+    proj = Matrix.perspective(w, h, 100.0, 1000.0, 10000.0)
+    transform = proj * Matrix.offset(400, 300, -200) * Matrix.rotate(15, 20, 0)
+
+    bvh_mesh = _make_grid_mesh3(10, 10, tracked=True)
+    linear_mesh = _make_grid_mesh3(10, 10, tracked=False)
+
+    for sx in (250.0, 350.0, 400.0, 445.0, 550.0):
+        for sy in (220.0, 300.0, 370.0):
+            for cull in (None, "ccw", "cw"):
+                hz_bvh = bvh_mesh.ray_hit(transform, sx, sy, cull)
+                hz_lin = linear_mesh.ray_hit(transform, sx, sy, cull)
+                if hz_lin is None:
+                    assert hz_bvh is None
+                else:
+                    assert hz_bvh == pytest.approx(hz_lin, abs=1e-6)
+                    assert bvh_mesh.ray_hit(transform, sx, sy, cull, hz_lin - 1e-3, True) is None
+                    assert bvh_mesh.ray_hit(transform, sx, sy, cull, hz_lin + 1e-3, True) is not None
+
+    # Moving geometry via set_geometry_data increments point_version and invalidates the BVH.
+    shifted = []
+    for x, y, z, _ in bvh_mesh.get_points():
+        shifted.extend((x + 500.0, y, z))
+    bvh_mesh.set_geometry_data(shifted)
+    bvh_mesh.bounds = (400.0, -100.0, -10.0, 600.0, 100.0, 10.0)
+    assert bvh_mesh.ray_hit(transform, 400.0, 300.0, None) is None
+
+
+def test_ancestor_depth_and_cull_propagate_into_projective_render():
+    """Outer 2D wrappers carrying gl_depth/gl_cull_face (as perspective + mesh creates) still depth-sort and cull."""
+    w, h = 800, 600
+    back_btn, front_btn = object(), object()
+
+    back = Render(200, 200)
+    back.add_focus(back_btn, None, 0, 0, 200, 200)
+    back_h = Render(200, 200)
+    back_h.reverse = Matrix.offset(300, 200, -300)
+    back_h.blit(back, (0, 0))
+
+    front_mesh = _make_mesh3_quad(-50, -50, 50, 50)
+    front_r = Render(0, 0)
+    front_r.mesh = front_mesh
+    front_r.reverse = Matrix.offset(400, 300, 100) * Matrix.rotate(0, 180, 0)
+    front_b = Render(0, 0)
+    front_b.blit(front_r, (0, 0))
+    front_b.add_focus(front_btn, None, 0, 0, 0, 0, 0, 0, front_b)
+
+    scene = Render(w, h)
+    scene.blit(front_b, (0, 0))
+    scene.blit(back_h, (0, 0))
+
+    # Perspective root without depth/cull; outer mesh wrapper supplies them.
+    prv = _make_perspective_root(scene, w, h, depth=False)
+    outer = Render(w, h)
+    outer.mesh = True
+    outer.add_property("depth", True)
+    outer.add_property("cull_face", "ccw")
+    outer.blit(prv, (0, 0))
+
+    # Back-facing front_b is culled by inherited cull_face="ccw", exposing back_btn.
+    assert outer.focus_at_point(400, 300, None) == (back_btn, None, None)
+
+    # Flip front_b to face camera; inherited depth=True lets it beat back_btn even though drawn earlier.
+    front_r.reverse = Matrix.offset(400, 300, 100)
+    assert outer.focus_at_point(400, 300, None) == (front_btn, None, None)
+
+
+def test_peeled_scene_keeps_focus_under_perspective_camera():
+    """Depth-peeled GLTFScene (gltf_pass='transparency_copy') keeps mouse focus inside a perspective camera."""
+    button = object()
+    child = Render(200, 200)
+    child.add_focus(button, None, 0, 0, 200, 200)
+    scene = Render(200, 200)
+    scene.blit(child, (0, 0))
+    peeled = renpy.gl2.gltf.peeled_scene(scene, [], 2, False)
+
+    holder = Render(200, 200)
+    holder.reverse = Matrix.offset(300, 200, -100)
+    holder.blit(peeled, (0, 0))
+    root = _make_perspective_root(holder, 800, 600, depth=True)
+
+    total = root.reverse * holder.reverse
+    sx, sy, _ = _project_point(total, 100, 100)
+    assert root.focus_at_point(sx, sy, None) == (button, None, None)
+
+
+def test_invisible_pass_focuses_does_not_occlude_and_keeps_transform():
+    """alpha=0.0 pass_focuses must not register opaque Mesh3 occluders, yet must transform invisible 3D hotspots."""
+    w, h = 800, 600
+    bg_btn, hot_btn = object(), object()
+
+    bg = Render(300, 300)
+    bg.add_focus(bg_btn, None, 0, 0, 300, 300)
+    bg_h = Render(300, 300)
+    bg_h.reverse = Matrix.offset(250, 150, -300)
+    bg_h.blit(bg, (0, 0))
+
+    invis_mesh = Render(0, 0)
+    invis_mesh.mesh = _make_mesh3_quad(-40, -40, 40, 40)
+    invis_tf = Render(0, 0)
+    invis_tf.alpha = 0.0
+    invis_tf.reverse = Matrix.offset(400, 300, 100)
+    invis_tf.depends_on(invis_mesh, focus=True)
+
+    hot = Render(100, 100)
+    hot.add_focus(hot_btn, None, 0, 0, 100, 100)
+    hot_tf = Render(100, 100)
+    hot_tf.alpha = 0.0
+    hot_tf.reverse = Matrix.offset(500, 250, 100)
+    hot_tf.depends_on(hot, focus=True)
+
+    scene = Render(w, h)
+    scene.blit(invis_tf, (0, 0))
+    scene.blit(hot_tf, (0, 0))
+    scene.blit(bg_h, (0, 0))
+    root = _make_perspective_root(scene, w, h, depth=True)
+
+    # Invisible Mesh3 at (400, 300) must NOT block bg_btn behind it.
+    assert root.focus_at_point(400, 300, None) == (bg_btn, None, None)
+
+    # Invisible hotspot button at (500..600, 250..350, z=100) must project through hot_tf.reverse.
+    hx, hy, _ = _project_point(root.reverse * hot_tf.reverse, 50, 50)
+    assert root.focus_at_point(hx, hy, None) == (hot_btn, None, None)
+
+
+def test_depth_test_false_overlay_and_mesh_clipping():
+    """gl_depth_test False overlays beat nearer scenery, and clipped Mesh3 buttons reject outside clicks."""
+    w, h = 800, 600
+    overlay_btn, clipped_btn = object(), object()
+
+    occ = Render(0, 0)
+    occ.mesh = _make_mesh3_quad(-60, -60, 60, 60)
+    occ.reverse = Matrix.offset(400, 300, 200)
+
+    overlay = Render(200, 200)
+    overlay.add_focus(overlay_btn, None, 0, 0, 200, 200)
+    overlay_h = Render(200, 200)
+    overlay_h.reverse = Matrix.offset(300, 200, -400)
+    overlay_h.add_property("depth_test", False)
+    overlay_h.blit(overlay, (0, 0))
+
+    scene = Render(w, h)
+    scene.blit(occ, (0, 0))
+    scene.blit(overlay_h, (0, 0))
+    assert _make_perspective_root(scene, w, h, depth=True).focus_at_point(400, 300, None) == (overlay_btn, None, None)
+
+    # Clipped Mesh3 button: mesh spans [-50, 50] around (50, 50), clipped to [0, 40) in x.
+    mesh_r = Render(0, 0)
+    mesh_r.mesh = _make_mesh3_quad(0, 0, 100, 100)
+    clip_r = Render(40, 100)
+    clip_r.xclipping = True
+    clip_r.blit(mesh_r, (0, 0))
+    clip_r.add_focus(clipped_btn, None, 0, 0, 0, 0, 0, 0, clip_r)
+    holder = Render(40, 100)
+    holder.reverse = Matrix.offset(350, 250, 0)
+    holder.blit(clip_r, (0, 0))
+    root = _make_perspective_root(holder, w, h, depth=True)
+    assert root.focus_at_point(370, 300, None) == (clipped_btn, None, None)
+    assert root.focus_at_point(420, 300, None) is None
+
+
+def test_take_focuses_clips_near_plane_quad_and_skips_out_of_frustum_mesh3():
+    """Near-plane-straddling tilted quads keep non-zero bounds; out-of-frustum Mesh3 buttons are excluded."""
+    w, h = 800, 600
+    tilted_btn, past_far_btn = object(), object()
+
+    # Large quad whose far-left/right corners straddle the near plane (eye at z=1000, near=100 -> plane at z=900).
+    quad = Render(400, 200)
+    quad.add_focus(tilted_btn, None, 0, 0, 400, 200)
+    quad_h = Render(400, 200)
+    quad_h.reverse = Matrix.offset(400, 300, 880) * Matrix.rotate(0, 60, 0) * Matrix.offset(-200, -100, 0)
+    quad_h.blit(quad, (0, 0))
+
+    # Mesh3 button completely behind the far plane (far=10000 -> plane at z=-9000).
+    far_mesh = Render(0, 0)
+    far_mesh.mesh = _make_mesh3_quad(-50, -50, 50, 50)
+    far_mesh.reverse = Matrix.offset(400, 300, -9500)
+    far_btn_r = Render(0, 0)
+    far_btn_r.blit(far_mesh, (0, 0))
+    far_btn_r.add_focus(past_far_btn, None, 0, 0, 0, 0, 0, 0, far_btn_r)
+
+    scene = Render(w, h)
+    scene.blit(quad_h, (0, 0))
+    scene.blit(far_btn_r, (0, 0))
+    focuses = []
+    _make_perspective_root(scene, w, h, depth=True).take_focuses(0, 0, w, h, IDENTITY, None, focuses)
+    assert [f.widget for f in focuses] == [tilted_btn]
+    assert focuses[0].w > 10 and focuses[0].h > 10
+
+
+def test_gltf_camera_and_projective_matrixtransform_events_unproject(mocker):
+    """GLTFCamera.event and projective matrixtransform Transform.event unproject screen pixels onto child space."""
+    rmod = renpy.display.render
+    received = []
+
+    class Probe:
+        def event(self, ev, x, y, st):
+            received.append((x, y))
+
+    # 1. GLTFCamera event unprojection.
+    probe = Probe()
+    cam = renpy.gl2.assimp.GLTFCamera.__new__(renpy.gl2.assimp.GLTFCamera)
+    cam.child = probe
+    cam.offset = (100, 50)
+
+    proj = Matrix.perspective(600, 500, 100.0, 1000.0, 10000.0)
+    view = Matrix.offset(0, 0, -200)
+    cam_inner = Render(600, 500)
+    cam_inner.matrix_kind = MATRIX_VIEW
+    cam_inner.reverse = view
+    cam_inner.blit(Render(600, 500), (0, 0))
+    projected = Render(600, 500)
+    projected.matrix_kind = MATRIX_PROJECTION
+    projected.reverse = proj
+    projected.blit(cam_inner, (0, 0))
+    viewport = Render(600, 500)
+    viewport.blit(projected, (0, 0))
+    cam_rv = Render(800, 600)
+    cam_rv.blit(viewport, cam.offset)
+    cam_rv.render_of.append(cam)
+
+    mocker.patch.object(rmod, "screen_render", cam_rv)
+    mocker.patch.object(rmod, "_projective_map_built", False)
+    mocker.patch.object(rmod, "_projective_map", None)
+
+    _, m_child = rmod.get_projective_matrices(cam)
+    sx, sy, _ = _project_point(m_child, 250.0, 180.0)
+    cam.event(object(), sx, sy, 0.0)
+    assert received[-1] == pytest.approx((250.0, 180.0), abs=1e-2)
+    assert rmod._projective_event_stack == []
+
+    # 2. Transform with projective matrixtransform (perspective=None) and mesh_pad wrapper.
+    tf = _event_transform(probe, perspective=None)
+    tf.reverse = proj
+    tf_r = Render(600, 500)
+    tf_r.reverse = proj
+    tf_r.blit(Render(600, 500), (0, 0))
+    pad_inner = Render(620, 520)
+    pad_inner.blit(tf_r, (10, 10))
+    pad_mesh = Render(620, 520)
+    pad_mesh.mesh = renpy.gl2.gl2mesh2.Mesh2.texture_grid_mesh(2, 2, 0, 0, 620, 520, 0, 0, 1, 1)
+    pad_mesh.blit(pad_inner, (0, 0))
+    pad_outer = Render(600, 500)
+    pad_outer.blit(pad_mesh, (-10, -10))
+    pad_outer.render_of.append(tf)
+
+    mocker.patch.object(rmod, "screen_render", pad_outer)
+    mocker.patch.object(rmod, "_projective_map_built", False)
+    mocker.patch.object(rmod, "_projective_map", None)
+
+    _, m_tf = rmod.get_projective_matrices(tf)
+    sx2, sy2, _ = _project_point(m_tf, 120.0, 90.0)
+    tf.event(object(), sx2, sy2, 0.0)
+    assert received[-1] == pytest.approx((120.0, 90.0), abs=1e-2)
+    assert rmod._projective_event_stack == []

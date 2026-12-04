@@ -1193,7 +1193,10 @@ class Transform(Container):
             return None
 
         stack = renpy.display.render._projective_event_stack
-        is_perspective = bool(self.state.perspective)
+        rev = getattr(self, "reverse", None)
+        is_perspective = bool(self.state.perspective) or (
+            rev is not None and (rev.wdx != 0.0 or rev.wdy != 0.0 or rev.wdz != 0.0 or rev.wdw != 1.0)
+        )
         same_event = bool(stack) and stack[-1][0] is ev
         m_child = None
 

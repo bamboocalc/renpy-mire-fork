@@ -787,3 +787,5 @@ cdef class Program:
             setter.set_texture(cache, texture)
 
         draw_mesh_elements(cache, ibo, mesh)
+        # Clear client-side pointers on the temporary FTL mesh before it is freed.
+        cache.sync_attrib_arrays(0)

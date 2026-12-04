@@ -180,8 +180,9 @@ cdef class GLStateCache:
         self.color_mask_a = True
         self.depth_test = False
 
-        # A new context starts with no vertex attribute arrays enabled.
-        self.enabled_attrib_mask = 0
+        # A new context starts with no vertex attribute arrays enabled; a kept one keeps its mask for reset() to disable.
+        if objects_lost:
+            self.enabled_attrib_mask = 0
 
         # Sampler-to-unit assignments belonged to the old context's programs.
         self.reset_serial += 1

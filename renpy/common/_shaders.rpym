@@ -244,9 +244,9 @@ init python:
     renpy.register_shader("renpy.gltf.cascades", glsl=300, fragment_functions="#define GLTF_CASCADES 1\n")
 
     _gltf_glass_shadow_variables = """
-        uniform sampler2D u_gltf_glass_color;
+        uniform highp sampler2D u_gltf_glass_color;
         uniform highp sampler2D u_gltf_glass_depth;
-        uniform sampler2D u_gltf_caustics;
+        uniform highp sampler2D u_gltf_caustics;
     """
     renpy.register_shader("renpy.gltf.colored_shadows", glsl=300, fragment_functions="#define GLTF_COLORED_SHADOWS 1\n")
     renpy.register_shader("renpy.gltf.caustics", glsl=300, fragment_functions="#define GLTF_CAUSTICS 1\n")
@@ -262,7 +262,7 @@ init python:
         uniform sampler2D u_tex_normals;
         uniform sampler2D u_tex_lightmap;
         uniform sampler2D u_tex_emissive;
-        uniform sampler2D u_tex_environment;
+        uniform highp sampler2D u_tex_environment;
         uniform vec2 u_tex_environment_OP_res;
         uniform float u_gltf_environment_pages;
         uniform float u_gltf_probe_count;
@@ -271,7 +271,7 @@ init python:
         uniform vec4 u_gltf_probe_origin[2];
         uniform sampler2D u_tex_transmission;
         uniform sampler2D u_tex_thickness;
-        uniform sampler2D u_gltf_background;
+        uniform highp sampler2D u_gltf_background;
         uniform highp sampler2D u_gltf_background_depth;
         uniform vec2 u_gltf_background_OP_res;
         uniform float u_gltf_transmission_enabled;
@@ -537,12 +537,16 @@ init python:
             u_material_base_color_uv0, u_material_base_color_uv1)) * u_color_base * v__color;
         #ifdef GLTF_REVEAL
         vec2 l__reveal = gltf_reveal_state(u_gltf_texture_reveal, v__reveal_h, gl_FragCoord.xy);
-        bool l__reveal_opaque = u_material_gltf_alphamode < 0.5 && u_material_transmission_factor <= 0.0;
+        bool l__reveal_opaque = u_material_gltf_alphamode < 0.5
+            && (u_gltf_transmission_enabled <= 0.5 || u_material_transmission_factor <= 0.0);
         #endif
         if (u_material_gltf_alphamode < 0.5) {
             base.a = 1.0;
             #ifdef GLTF_REVEAL
-            if (!l__reveal_opaque) base.a = l__reveal.x;
+            if (!l__reveal_opaque) {
+                if (u_gltf_texture_reveal < 1.0 && l__reveal.x <= 0.0) discard;
+                base.a = l__reveal.x;
+            }
             #endif
         } else if (u_material_gltf_alphamode < 1.5) {
             if (base.a < u_material_gltf_alphacutoff) discard;
@@ -790,8 +794,10 @@ init python:
                 vec3 environment = mix(l__environment(ray, floor(band)), l__environment(ray, ceil(band)), fract(band));
                 vec3 incoming = background.rgb + (1.0 - background.a) * environment * u_gltf_environment_intensity;
                 if (travel > 0.0 && u_material_attenuation_distance > 0.0) {
-                    incoming *= pow(u_material_attenuation_color,
-                        vec3(travel * u_gltf_meters_per_unit / u_material_attenuation_distance));
+                    float attenuation_exp = travel * u_gltf_meters_per_unit / u_material_attenuation_distance;
+                    if (attenuation_exp > 0.0) {
+                        incoming *= pow(u_material_attenuation_color, vec3(attenuation_exp));
+                    }
                 }
                 vec3 reflectance = l__fresnel(nv, f0, f90);
                 color += incoming * base.rgb * (vec3(1.0) - reflectance) * transmission * (1.0 - metallic);
@@ -851,7 +857,7 @@ init python:
         fragment_functions="#define GLTF_PEEL_FULL_COVERAGE 1\n")
 
     renpy.register_shader("renpy.gltf.depth_copy", glsl=300, variables="""
-        uniform sampler2D tex0;
+        uniform highp sampler2D tex0;
         uniform highp sampler2D u_gltf_copy_depth;
         in vec2 a_tex_coord;
         out vec2 v__uv;
@@ -985,8 +991,10 @@ init python:
             float thickness = u_material_thickness_factor * texture(u_tex_thickness, v__thickness_uv).g;
             float travel = thickness / max(length(mat3(transpose(u_model_OP_inverse_transpose)) * ray), 0.000001);
             vec3 tint = clamp(base.rgb, 0.0, 1.0) * transmission * (1.0 - metallic) * (vec3(1.0) - fresnel);
-            if (travel > 0.0 && u_material_attenuation_distance > 0.0)
-                tint *= pow(u_material_attenuation_color, vec3(travel * u_gltf_meters_per_unit / u_material_attenuation_distance));
+            if (travel > 0.0 && u_material_attenuation_distance > 0.0) {
+                float attenuation_exp = travel * u_gltf_meters_per_unit / u_material_attenuation_distance;
+                if (attenuation_exp > 0.0) tint *= pow(u_material_attenuation_color, vec3(attenuation_exp));
+            }
             tint = mix(vec3(1.0), tint, coverage);
             // A clear lens with IOR above 1 still bends light for caustics.
             if (ior <= 1.0 && all(greaterThanEqual(tint, vec3(0.999999)))) discard;
@@ -1016,9 +1024,9 @@ init python:
         uniform float u_gltf_caustic_warp;
         uniform float u_gltf_meters_per_unit;
         uniform highp sampler2D u_gltf_shadow;
-        uniform sampler2D u_gltf_glass_color;
+        uniform highp sampler2D u_gltf_glass_color;
         uniform highp sampler2D u_gltf_glass_depth;
-        uniform sampler2D u_gltf_caustic_data;
+        uniform highp sampler2D u_gltf_caustic_data;
         in vec2 a_tex_coord;
         out vec2 v__source;
         out float v__valid;
@@ -1101,7 +1109,7 @@ init python:
     """)
 
     renpy.register_shader("renpy.gltf.environment", glsl=300, variables="""
-        uniform sampler2D tex0;
+        uniform highp sampler2D tex0;
         uniform vec2 res0;
         uniform float u_gltf_filter_samples;
         uniform float u_gltf_filter_region;
@@ -1249,7 +1257,7 @@ init python:
     """)
 
     renpy.register_shader("renpy.gltf.dof", glsl=300, variables="""
-        uniform sampler2D tex0;
+        uniform highp sampler2D tex0;
         uniform vec2 res0;
         uniform vec3 u_gltf_dof_focus;
         uniform float u_gltf_exposure;
@@ -1278,7 +1286,7 @@ init python:
     """ + _gltf_guard_fragment)
 
     renpy.register_shader("renpy.gltf.output", glsl=300, variables="""
-        uniform sampler2D tex0;
+        uniform highp sampler2D tex0;
         uniform float u_gltf_exposure;
         uniform float u_gltf_tone_mapping;
         in vec2 a_tex_coord;

@@ -121,6 +121,8 @@ cdef class Render:
     cpdef int blit(Render self, source, tuple pos, object focus=*, object main=*, object index=*)
     cpdef int subpixel_blit(Render self, source, tuple pos, object focus=*, object main=*, object index=*)
     cpdef int absolute_blit(Render self, source, tuple pos, object focus=*, object main=*, object index=*)
+    cdef _focus_at_point_2d(Render self, double x, double y, object screen,
+        bint has_depth, bint depth_test, object cull_face, bint visible)
 
 
 cpdef render(object d, object widtho, object heighto, double st, double at)

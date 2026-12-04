@@ -170,3 +170,25 @@ def test_ready_one_texture_orders_smallest_transfer_first(loader, mocker):
 
     assert order == ["small", "compressed", "medium", "large"]
     assert all(t.loaded for t in (large, compressed, small, medium))
+
+
+def test_texture_loader_init_es32_hdr_and_anisotropy_guards():
+    """Core ES 3.2 without color-buffer float extension must not claim hdr_targets or query anisotropy."""
+    from types import SimpleNamespace
+
+    draw = GL2Draw.__new__(GL2Draw)
+    draw.gles = True
+    draw.gl_extensions = set()
+    draw.info = {"gpu_driver_version": "OpenGL ES 3.2"}
+    draw.shader_cache = SimpleNamespace(get=lambda *a: None)
+    loader = TextureLoader(draw)
+
+    loader.init()
+
+    assert loader.hdr_targets is False
+    assert loader.srgb_textures is True
+    assert loader.max_anisotropy == 1.0
+
+    draw.gl_extensions = {"GL_EXT_color_buffer_half_float"}
+    loader.init()
+    assert loader.hdr_targets is True

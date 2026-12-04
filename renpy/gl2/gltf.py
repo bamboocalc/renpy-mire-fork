@@ -551,6 +551,14 @@ def refraction_guard(child, margin):
     return expanded, mask, (mx / expanded.width, my / expanded.height, px / expanded.width, py / expanded.height)
 
 
+def _casts_reveal_shadow(uniforms):
+    """Opaque clay casts immediately; masked, blended, and transmissive casters wait until half revealed."""
+    alphamode = uniforms.get("u_material_gltf_alphamode", 0)
+    if alphamode >= 0.5 or uniforms.get("u_material_transmission_factor", 0) > 0:
+        return uniforms.get("u_gltf_texture_reveal", 1.0) >= 0.5
+    return True
+
+
 def light_uniforms(lights, meters_per_unit):
     """Pack fixed-size arrays so every compiled shader sees the same validated light layout."""
     if len(lights) > MAX_LIGHTS:
@@ -772,7 +780,8 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
         return rv
 
     casters = [record for record in meshes if "u_material_base_color_uv0" in record[4]
-        and record[4].get("u_material_gltf_alphamode", 0) != 2 and record[5].get("gltf_cast_shadows", True)]
+        and record[4].get("u_material_gltf_alphamode", 0) < 1.5 and record[5].get("gltf_cast_shadows", True)
+        and _casts_reveal_shadow(record[4])]
 
     def draw(target, records, job, viewport):
         matrix, position, far, radial = job
@@ -847,15 +856,15 @@ def glass_shadows(meshes, plan, opaque, meters_per_unit, cache=None, owner=None)
     jobs, columns, rows, size = (plan[name] for name in ("jobs", "columns", "rows", "size"))
     width, height = columns * size, rows * size
     casters = [record for record in meshes if "u_material_base_color_uv0" in record[4]
-        and record[5].get("gltf_cast_shadows", True) and
-        (record[4].get("u_material_gltf_alphamode", 0) == 2 or record[4].get("u_material_transmission_factor", 0) > 0)]
+        and record[5].get("gltf_cast_shadows", True) and _casts_reveal_shadow(record[4]) and
+        (record[4].get("u_material_gltf_alphamode", 0) >= 1.5 or record[4].get("u_material_transmission_factor", 0) > 0)]
     keys = tuple(shadow_signature(record, True, colored=True) for record in casters)
     signature = (tuple((matrix_values(m), tuple(p), f, r) for m, p, f, r in jobs), width, height,
         meters_per_unit, keys) if all(key is not None for key in keys) else None
     # Opaque geometry affects which glass layers survive even when its color is irrelevant.
     opaque_keys = tuple(shadow_signature(record, True) for record in meshes
         if "u_material_base_color_uv0" in record[4] and record[5].get("gltf_cast_shadows", True)
-        and record[4].get("u_material_gltf_alphamode", 0) != 2)
+        and record[4].get("u_material_gltf_alphamode", 0) < 1.5 and _casts_reveal_shadow(record[4]))
     signature = (signature, opaque_keys) if signature is not None and all(key is not None for key in opaque_keys) else None
     plan["glass_signature"], plan["glass_casters"] = signature, casters
     reference = cache.owner(owner) if cache is not None else None
@@ -924,10 +933,14 @@ def glass_layer(casters, plan, opaque, previous, meters_per_unit, *, data=False)
             for name, value in properties.items():
                 if name.startswith(("texture_wrap", "texture_scaling")):
                     shadow.add_property(name, value)
+            gl = renpy.uguu
+            # Depth atlases have no mipmaps and must not inherit ancestor wrap or filtering modes.
+            for sampler in ("gltf_glass_opaque", "gltf_glass_previous"):
+                shadow.add_property("texture_wrap_" + sampler, (gl.GL_CLAMP_TO_EDGE, gl.GL_CLAMP_TO_EDGE))
+                shadow.add_property("texture_scaling_" + sampler, (gl.GL_NEAREST, gl.GL_NEAREST))
             shadow.add_property("gltf_shadow_viewport", ((tile % columns) * size, (tile // columns) * size, size, size))
             shadow.add_property("frustum_cull", True)
             shadow.add_property("cull_face", None)
-            gl = renpy.uguu
             shadow.add_property("blend_func", (gl.GL_FUNC_ADD, gl.GL_ONE, gl.GL_ZERO, gl.GL_FUNC_ADD, gl.GL_ONE, gl.GL_ZERO))
             layer.blit(shadow, (0, 0))
     return layer

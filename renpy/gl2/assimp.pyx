@@ -359,6 +359,7 @@ def free_memory():
     with loader_lock:
         with cache_lock:
             cache.clear()
+    _late_rendered.clear()
 
 
 def get_diagnostics():
@@ -639,6 +640,16 @@ predicted: set[GLTFModel]|None = None
 
 new_predicted: set[GLTFModel] = set()
 "The same, but before finish_predict() is called."
+
+_late_rendered = weakref.WeakSet()
+_post_predict_set = None
+
+
+cdef void _record_rendered(model):
+    if new_predicted is _post_predict_set:
+        _late_rendered.add(model)
+    else:
+        new_predicted.add(model)
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
@@ -2092,7 +2103,7 @@ class GLTFModel(Displayable):
         return (matrices, visible, weights) if include_weights else (matrices, visible)
 
     def render(self, width, height, st, at):
-        new_predicted.add(self)
+        _record_rendered(self)
         model_data = self.load()
         materials, mesh_textures, root_textures, textures = self._prepared(model_data)
         matrices, visible, weights = self._pose(model_data, st, include_weights=True)
@@ -2160,8 +2171,9 @@ class GLTFModel(Displayable):
                         for name, tex in root_textures.items() if name not in mi_textures)
                 if not mesh_ready:
                     reveal_state[mi] = None
-                    is_masked = self.material_alpha and uniforms.get("u_material_gltf_alphamode", 0.0) == 1.0
-                    is_blended = self.material_alpha and uniforms.get("u_material_gltf_alphamode", 0.0) == 2.0
+                    alphamode = uniforms.get("u_material_gltf_alphamode", 0.0)
+                    is_masked = self.material_alpha and 0.5 <= alphamode < 1.5
+                    is_blended = self.material_alpha and alphamode >= 1.5
                     is_transmissive = ("renpy.gltf.pbr" in self.shaders
                         and uniforms.get("u_material_transmission_factor", 0.0) > 0.0)
                     if is_masked or is_blended or is_transmissive:
@@ -2391,7 +2403,7 @@ class GLTFCamera(Displayable):
     def render(self, width, height, st, at):
         width, height = max(width, 1), max(height, 1)
         # A camera-only source may never be drawn, but its import must stay predicted.
-        new_predicted.add(self.source)
+        _record_rendered(self.source)
         data = self.source.load()
         node = data.asset.camera_node(self.camera, self.node)
         definition = data.asset.cameras[data.asset.nodes[node]["camera"]]
@@ -2421,6 +2433,24 @@ class GLTFCamera(Displayable):
         return [self.child] if self.child is self.source else [self.child, self.source]
 
     def event(self, ev, x, y, st):
+        stack = renpy.display.render._projective_event_stack
+        same_event = bool(stack) and stack[-1][0] is ev
+        matrices = renpy.display.render.get_projective_matrices(self)
+        if matrices is not None:
+            if same_event:
+                _, sx, sy = stack[-1]
+            else:
+                sx, sy = matrices[0].transform(x, y)
+            stack.append((ev, sx, sy))
+            try:
+                pt = renpy.display.render.unproject_matrix(matrices[1], sx, sy)
+                if pt is None:
+                    cx, cy = -1000000.0, -1000000.0
+                else:
+                    cx, cy = pt
+                return self.child.event(ev, cx, cy, st)
+            finally:
+                stack.pop()
         return self.child.event(ev, x - self.offset[0], y - self.offset[1], st)
 
     def _handles_event(self, event):
@@ -3035,8 +3065,8 @@ class GLTFDepthOfField(Displayable):
         if scene is None:
             raise ValueError("GLTFDepthOfField requires a GLTFScene with depth_output=True.")
         rv = Render(*source.get_size())
-        rv.depends_on(source)
-        rv.blit(scene, (0, 0))
+        rv.depends_on(source, focus=True)
+        rv.blit(scene, (0, 0), focus=False)
         rv.mesh = True
         rv.add_shader("renpy.gltf.dof")
         if source.properties is not None and "mesh_oversample" in source.properties:
@@ -3069,6 +3099,17 @@ class GLTFDepthOfField(Displayable):
         return ()
 
 
+def reset_predict():
+    """Clear per-tick predicted models at interaction start so skipped interactions don't leak."""
+
+    global new_predicted
+    global _post_predict_set
+
+    new_predicted = set()
+    _post_predict_set = None
+    _late_rendered.clear()
+
+
 def finish_predict():
     """
     Called to finish the prediction process.
@@ -3076,9 +3117,12 @@ def finish_predict():
 
     global predicted
     global new_predicted
+    global _post_predict_set
 
     changed = new_predicted != predicted
-    predicted, new_predicted = new_predicted, set()
+    _post_predict_set = set()
+    predicted, new_predicted = new_predicted, _post_predict_set
+    _late_rendered.clear()
     if changed:
         renpy.display.im.cache.start_prediction()
 
@@ -3093,7 +3137,11 @@ def preload():
 
     active = list(predicted)
     # Keep models rendered this tick until finish_predict() rotates new_predicted into predicted.
-    predicted_keys = { i.cache_key for i in active } | { i.cache_key for i in list(new_predicted) }
+    predicted_keys = (
+        { i.cache_key for i in active }
+        | { i.cache_key for i in list(new_predicted) }
+        | { i.cache_key for i in list(_late_rendered) }
+    )
 
     with cache_lock:
         budget = max(0, renpy.config.gltf_model_cache_size_mb) * 1024 * 1024

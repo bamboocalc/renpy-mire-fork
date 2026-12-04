@@ -149,7 +149,6 @@ cdef class TextureLoader:
         self.ftl_program = self.draw.shader_cache.get(("renpy.ftl",))
 
         self.max_anisotropy = 1.0
-        glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY_EXT, &self.max_anisotropy)
 
         extensions = self.draw.gl_extensions or set()
         version = self.draw.info.get("gpu_driver_version", "0.0").removeprefix("OpenGL ES ").split()[0]
@@ -157,11 +156,13 @@ cdef class TextureLoader:
             major, minor = map(int, version.split(".")[:2])
         except ValueError:
             major, minor = 0, 0
+        if "GL_EXT_texture_filter_anisotropic" in extensions or (not self.draw.gles and (major, minor) >= (4, 6)):
+            glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY_EXT, &self.max_anisotropy)
         # OpenGL ES 2.0 has no sized sRGB internal format.
         self.srgb_textures = ((major, minor) >= (3, 0) if self.draw.gles
             else "GL_EXT_texture_sRGB" in extensions or (major, minor) >= (2, 1))
+        # Core OpenGL ES 3.2 does not guarantee renderable RGBA16F without a color-buffer float extension.
         self.hdr_targets = ((not self.draw.gles and (major, minor) >= (3, 0)) or
-            (self.draw.gles and (major, minor) >= (3, 2)) or
             bool({"GL_EXT_color_buffer_float", "GL_EXT_color_buffer_half_float"} & extensions))
         bptc = { "GL_ARB_texture_compression_bptc", "GL_EXT_texture_compression_bptc" } & extensions
 
@@ -840,6 +841,7 @@ cdef class GLTexture(GL2Model):
             glGenTextures(1, &number)
 
         glBindTexture(GL_TEXTURE_2D, number)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
@@ -929,7 +931,7 @@ cdef class GLTexture(GL2Model):
 
             glGenBuffers(1, &pixel_buffer)
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, ((s.h - 1) * s.pitch + self.width * 4) if s.h > 0 else 0, s.pixels, GL_STREAM_DRAW)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
             glDeleteBuffers(1, &pixel_buffer)
@@ -1052,7 +1054,7 @@ cdef class GLTexture(GL2Model):
 
             glGenBuffers(1, &pixel_buffer)
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, ((s.h - 1) * s.pitch + self.width * 4) if s.h > 0 else 0, s.pixels, GL_STREAM_DRAW)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
             glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
                 GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
@@ -1274,6 +1276,13 @@ cdef class GLTexture(GL2Model):
                 stats["steps"] += 1
                 stats["seconds"] += elapsed
                 stats["max_seconds"] = max(stats["max_seconds"], elapsed)
+
+    def requeue(self):
+        """Re-adds this unloaded texture to its loader's upload queue if it still has upload data."""
+        if (not self.loaded) and (self.loader is not None) and (self.surface is not None or self.compressed is not None):
+            self.loader.texture_load_queue.add(self)
+            return True
+        return False
 
     cpdef subsurface(self, rect):
         rv = GL2Model.subsurface(self, rect)

@@ -21,12 +21,162 @@
 
 from __future__ import print_function
 
-from libc.stdlib cimport malloc, free
+from libc.stdlib cimport malloc, realloc, free
 from libc.math cimport hypot, fabs, fabsf, isfinite
 
 from renpy.gl2.gl2polygon cimport Polygon, Point2
 from renpy.gl2.gl2mesh cimport Mesh, AttributeLayout
 from renpy.gl2.gl2mesh import SOLID_LAYOUT, TEXTURE_LAYOUT
+
+cdef struct TriBox:
+    float minx
+    float miny
+    float minz
+    float maxx
+    float maxy
+    float maxz
+    float cx
+    float cy
+    float cz
+
+cdef struct BVHBuildItem:
+    int node_idx
+    int start
+    int end
+    int depth
+
+cdef inline bint _ray_box_hit(
+        const BVHNode *node,
+        double ox, double oy, double oz,
+        double dx, double dy, double dz,
+        double inv_dx, double inv_dy, double inv_dz,
+        double ray_tmin, double ray_tmax,
+        double *out_t) noexcept:
+
+    cdef double tmin = ray_tmin, tmax = ray_tmax, t1, t2, tmp
+
+    if fabs(dx) < 1e-12:
+        if ox < node.minx - 1e-5 or ox > node.maxx + 1e-5:
+            return False
+    else:
+        t1 = (node.minx - 1e-5 - ox) * inv_dx
+        t2 = (node.maxx + 1e-5 - ox) * inv_dx
+        if t1 > t2:
+            tmp = t1; t1 = t2; t2 = tmp
+        if t1 > tmin: tmin = t1
+        if t2 < tmax: tmax = t2
+        if tmin > tmax:
+            return False
+
+    if fabs(dy) < 1e-12:
+        if oy < node.miny - 1e-5 or oy > node.maxy + 1e-5:
+            return False
+    else:
+        t1 = (node.miny - 1e-5 - oy) * inv_dy
+        t2 = (node.maxy + 1e-5 - oy) * inv_dy
+        if t1 > t2:
+            tmp = t1; t1 = t2; t2 = tmp
+        if t1 > tmin: tmin = t1
+        if t2 < tmax: tmax = t2
+        if tmin > tmax:
+            return False
+
+    if fabs(dz) < 1e-12:
+        if oz < node.minz - 1e-5 or oz > node.maxz + 1e-5:
+            return False
+    else:
+        t1 = (node.minz - 1e-5 - oz) * inv_dz
+        t2 = (node.maxz + 1e-5 - oz) * inv_dz
+        if t1 > t2:
+            tmp = t1; t1 = t2; t2 = tmp
+        if t1 > tmin: tmin = t1
+        if t2 < tmax: tmax = t2
+        if tmin > tmax:
+            return False
+
+    out_t[0] = tmin
+    return True
+
+cdef inline bint _ray_triangle_hit(
+        Point3 *pts, int num_points, unsigned int *tris, int tri_idx,
+        Matrix transform, int cull_mode,
+        double ox, double oy, double oz, double dx, double dy, double dz,
+        double best_z, double *out_z, double *out_t) noexcept:
+
+    cdef unsigned int i0 = tris[tri_idx * 3]
+    cdef unsigned int i1 = tris[tri_idx * 3 + 1]
+    cdef unsigned int i2 = tris[tri_idx * 3 + 2]
+    cdef double v0x, v0y, v0z, e1x, e1y, e1z, e2x, e2y, e2z
+    cdef double pvecx, pvecy, pvecz, tvecx, tvecy, tvecz, qvecx, qvecy, qvecz
+    cdef double det, inv_det, u, v, t, hx, hy, hz, z_ndc, cross_h
+    cdef float px, py, pz, pw
+    cdef float ax0, ay0, az0, aw0, ax1, ay1, az1, aw1, ax2, ay2, az2, aw2
+
+    if i0 >= <unsigned int> num_points or i1 >= <unsigned int> num_points or i2 >= <unsigned int> num_points:
+        return False
+
+    v0x = pts[i0].x
+    v0y = pts[i0].y
+    v0z = pts[i0].z
+    e1x = pts[i1].x - v0x
+    e1y = pts[i1].y - v0y
+    e1z = pts[i1].z - v0z
+    e2x = pts[i2].x - v0x
+    e2y = pts[i2].y - v0y
+    e2z = pts[i2].z - v0z
+
+    pvecx = dy * e2z - dz * e2y
+    pvecy = dz * e2x - dx * e2z
+    pvecz = dx * e2y - dy * e2x
+    det = e1x * pvecx + e1y * pvecy + e1z * pvecz
+    if fabs(det) < 1e-12:
+        return False
+
+    inv_det = 1.0 / det
+    tvecx = ox - v0x
+    tvecy = oy - v0y
+    tvecz = oz - v0z
+    u = (tvecx * pvecx + tvecy * pvecy + tvecz * pvecz) * inv_det
+    if u < -1e-6 or u > 1.0 + 1e-6:
+        return False
+
+    qvecx = tvecy * e1z - tvecz * e1y
+    qvecy = tvecz * e1x - tvecx * e1z
+    qvecz = tvecx * e1y - tvecy * e1x
+    v = (dx * qvecx + dy * qvecy + dz * qvecz) * inv_det
+    if v < -1e-6 or u + v > 1.0 + 1e-6:
+        return False
+
+    t = (e2x * qvecx + e2y * qvecy + e2z * qvecz) * inv_det
+    hx = ox + t * dx
+    hy = oy + t * dy
+    hz = oz + t * dz
+
+    transform.transform4(&px, &py, &pz, &pw, <float> hx, <float> hy, <float> hz, 1.0)
+    if pw <= 1e-6:
+        return False
+
+    z_ndc = pz / pw
+    if z_ndc < -1.0 or z_ndc > 1.0 or z_ndc >= best_z:
+        return False
+
+    if cull_mode != 0:
+        transform.transform4(&ax0, &ay0, &az0, &aw0, pts[i0].x, pts[i0].y, pts[i0].z, 1.0)
+        transform.transform4(&ax1, &ay1, &az1, &aw1, pts[i1].x, pts[i1].y, pts[i1].z, 1.0)
+        transform.transform4(&ax2, &ay2, &az2, &aw2, pts[i2].x, pts[i2].y, pts[i2].z, 1.0)
+        cross_h = (
+            <double> ax0 * (<double> ay1 * aw2 - <double> aw1 * ay2)
+            - <double> ay0 * (<double> ax1 * aw2 - <double> aw1 * ax2)
+            + <double> aw0 * (<double> ax1 * ay2 - <double> ay1 * ax2)
+        )
+        if cull_mode == 1 and cross_h <= 0.0:
+            return False
+        if cull_mode == 2 and cross_h >= 0.0:
+            return False
+
+    out_z[0] = z_ndc
+    out_t[0] = t
+    return True
 
 cdef class Mesh3(Mesh):
 
@@ -74,6 +224,14 @@ cdef class Mesh3(Mesh):
 
         if self.allocated_triangles:
             free(self.triangle)
+
+        if self.bvh_nodes != NULL:
+            free(self.bvh_nodes)
+            self.bvh_nodes = NULL
+
+        if self.bvh_tris != NULL:
+            free(self.bvh_tris)
+            self.bvh_tris = NULL
 
     def __repr__(Mesh3 self):
 
@@ -253,28 +411,234 @@ cdef class Mesh3(Mesh):
 
         return False
 
+    cdef bint _ensure_bvh(Mesh3 self) noexcept:
+        cdef int i, k, valid = 0, max_nodes, node_count, sp = 0
+        cdef int ni, start, end, depth, count, axis, mid, left_i, right_i, left_node, right_node
+        cdef unsigned int i0, i1, i2, tmp_tri
+        cdef float x0, y0, z0, x1, y1, z1, x2, y2, z2
+        cdef float minx, miny, minz, maxx, maxy, maxz
+        cdef float bminx, bminy, bminz, bmaxx, bmaxy, bmaxz
+        cdef float cminx, cminy, cminz, cmaxx, cmaxy, cmaxz
+        cdef float ex, ey, ez, extent, split, val
+        cdef Point3 *pts = self.point
+        cdef unsigned int *tris = self.triangle
+        cdef TriBox *boxes = NULL
+        cdef TriBox *tb
+        cdef unsigned int *bvh_tris = NULL
+        cdef BVHNode *nodes = NULL
+        cdef BVHNode *shrunk
+        cdef BVHBuildItem stack[64]
+        cdef BVHBuildItem item
+
+        if self.triangles < 32 or self.point_version == 0 or self.triangle_version == 0:
+            return False
+
+        if (self.bvh_nodes != NULL
+                and self.bvh_point_version == self.point_version
+                and self.bvh_triangle_version == self.triangle_version):
+            return True
+
+        if self.bvh_nodes != NULL:
+            free(self.bvh_nodes)
+            self.bvh_nodes = NULL
+        if self.bvh_tris != NULL:
+            free(self.bvh_tris)
+            self.bvh_tris = NULL
+        self.bvh_node_count = 0
+
+        boxes = <TriBox *> malloc(self.triangles * sizeof(TriBox))
+        bvh_tris = <unsigned int *> malloc(self.triangles * sizeof(unsigned int))
+        if boxes == NULL or bvh_tris == NULL:
+            free(boxes)
+            free(bvh_tris)
+            return False
+
+        for i in range(self.triangles):
+            i0 = tris[i * 3]
+            i1 = tris[i * 3 + 1]
+            i2 = tris[i * 3 + 2]
+            if i0 >= <unsigned int> self.points or i1 >= <unsigned int> self.points or i2 >= <unsigned int> self.points:
+                continue
+            x0 = pts[i0].x; y0 = pts[i0].y; z0 = pts[i0].z
+            x1 = pts[i1].x; y1 = pts[i1].y; z1 = pts[i1].z
+            x2 = pts[i2].x; y2 = pts[i2].y; z2 = pts[i2].z
+            if not (isfinite(x0) and isfinite(y0) and isfinite(z0)
+                    and isfinite(x1) and isfinite(y1) and isfinite(z1)
+                    and isfinite(x2) and isfinite(y2) and isfinite(z2)):
+                continue
+            minx = x0 if x0 < x1 else x1
+            if x2 < minx: minx = x2
+            miny = y0 if y0 < y1 else y1
+            if y2 < miny: miny = y2
+            minz = z0 if z0 < z1 else z1
+            if z2 < minz: minz = z2
+            maxx = x0 if x0 > x1 else x1
+            if x2 > maxx: maxx = x2
+            maxy = y0 if y0 > y1 else y1
+            if y2 > maxy: maxy = y2
+            maxz = z0 if z0 > z1 else z1
+            if z2 > maxz: maxz = z2
+            boxes[i].minx = minx; boxes[i].miny = miny; boxes[i].minz = minz
+            boxes[i].maxx = maxx; boxes[i].maxy = maxy; boxes[i].maxz = maxz
+            boxes[i].cx = 0.5 * (minx + maxx)
+            boxes[i].cy = 0.5 * (miny + maxy)
+            boxes[i].cz = 0.5 * (minz + maxz)
+            bvh_tris[valid] = i
+            valid += 1
+
+        if valid == 0:
+            free(boxes)
+            free(bvh_tris)
+            return False
+
+        max_nodes = 2 * valid
+        nodes = <BVHNode *> malloc(max_nodes * sizeof(BVHNode))
+        if nodes == NULL:
+            free(boxes)
+            free(bvh_tris)
+            return False
+
+        node_count = 1
+        stack[0].node_idx = 0
+        stack[0].start = 0
+        stack[0].end = valid
+        stack[0].depth = 0
+        sp = 1
+
+        while sp > 0:
+            sp -= 1
+            item = stack[sp]
+            ni = item.node_idx
+            start = item.start
+            end = item.end
+            depth = item.depth
+            count = end - start
+
+            tb = &boxes[bvh_tris[start]]
+            bminx = tb.minx; bminy = tb.miny; bminz = tb.minz
+            bmaxx = tb.maxx; bmaxy = tb.maxy; bmaxz = tb.maxz
+            cminx = cmaxx = tb.cx
+            cminy = cmaxy = tb.cy
+            cminz = cmaxz = tb.cz
+
+            for k in range(start + 1, end):
+                tb = &boxes[bvh_tris[k]]
+                if tb.minx < bminx: bminx = tb.minx
+                if tb.miny < bminy: bminy = tb.miny
+                if tb.minz < bminz: bminz = tb.minz
+                if tb.maxx > bmaxx: bmaxx = tb.maxx
+                if tb.maxy > bmaxy: bmaxy = tb.maxy
+                if tb.maxz > bmaxz: bmaxz = tb.maxz
+                if tb.cx < cminx: cminx = tb.cx
+                if tb.cx > cmaxx: cmaxx = tb.cx
+                if tb.cy < cminy: cminy = tb.cy
+                if tb.cy > cmaxy: cmaxy = tb.cy
+                if tb.cz < cminz: cminz = tb.cz
+                if tb.cz > cmaxz: cmaxz = tb.cz
+
+            nodes[ni].minx = bminx; nodes[ni].miny = bminy; nodes[ni].minz = bminz
+            nodes[ni].maxx = bmaxx; nodes[ni].maxy = bmaxy; nodes[ni].maxz = bmaxz
+
+            if count <= 8 or depth >= 60 or node_count + 2 > max_nodes:
+                nodes[ni].left = start
+                nodes[ni].right = 0
+                nodes[ni].count = count
+                continue
+
+            ex = cmaxx - cminx
+            ey = cmaxy - cminy
+            ez = cmaxz - cminz
+            axis = 0
+            extent = ex
+            if ey > extent:
+                axis = 1
+                extent = ey
+            if ez > extent:
+                axis = 2
+                extent = ez
+
+            # Fall back to equal-count halving past depth 32 so tree depth stays strictly below stack[64].
+            if depth >= 32 or extent <= 1e-12:
+                mid = start + (count >> 1)
+            else:
+                if axis == 0:
+                    split = 0.5 * (cminx + cmaxx)
+                elif axis == 1:
+                    split = 0.5 * (cminy + cmaxy)
+                else:
+                    split = 0.5 * (cminz + cmaxz)
+
+                left_i = start
+                right_i = end - 1
+                while left_i <= right_i:
+                    if axis == 0:
+                        val = boxes[bvh_tris[left_i]].cx
+                    elif axis == 1:
+                        val = boxes[bvh_tris[left_i]].cy
+                    else:
+                        val = boxes[bvh_tris[left_i]].cz
+                    if val < split:
+                        left_i += 1
+                    else:
+                        tmp_tri = bvh_tris[left_i]
+                        bvh_tris[left_i] = bvh_tris[right_i]
+                        bvh_tris[right_i] = tmp_tri
+                        right_i -= 1
+                mid = left_i
+                if mid <= start or mid >= end:
+                    mid = start + (count >> 1)
+
+            left_node = node_count
+            right_node = node_count + 1
+            node_count += 2
+            nodes[ni].left = left_node
+            nodes[ni].right = right_node
+            nodes[ni].count = 0
+
+            stack[sp].node_idx = right_node
+            stack[sp].start = mid
+            stack[sp].end = end
+            stack[sp].depth = depth + 1
+            sp += 1
+            stack[sp].node_idx = left_node
+            stack[sp].start = start
+            stack[sp].end = mid
+            stack[sp].depth = depth + 1
+            sp += 1
+
+        free(boxes)
+        shrunk = <BVHNode *> realloc(nodes, node_count * sizeof(BVHNode))
+        if shrunk != NULL:
+            nodes = shrunk
+
+        self.bvh_nodes = nodes
+        self.bvh_tris = bvh_tris
+        self.bvh_node_count = node_count
+        self.bvh_point_version = self.point_version
+        self.bvh_triangle_version = self.triangle_version
+        return True
+
     cpdef object ray_hit(Mesh3 self, Matrix transform, double sx, double sy, object cull_face=None,
             double max_z=2.0, bint any_hit=False):
         """Returns a hit before max_z in clip depth [-1, 1], nearest unless any_hit is requested."""
 
-        if self.triangles <= 0 or self.points <= 0:
+        if self.triangles <= 0 or self.points <= 0 or max_z <= -1.0:
             return None
 
-        cdef int i, pos_w = 0, cull_mode = 0
+        cdef int i, k, sp, ni, pos_w = 0, cull_mode = 0
         cdef float px, py, pz, pw, nx, ny, nz, nw, fx, fy, fz, fw
-        cdef float ax0, ay0, az0, aw0, ax1, ay1, az1, aw1, ax2, ay2, az2, aw2
         cdef double bx0, by0, bz0, bx1, by1, bz1
         cdef double minx = 0.0, maxx = 0.0, miny = 0.0, maxy = 0.0, vx, vy
-        cdef double ox, oy, oz, dx, dy, dz
-        cdef double tmin, tmax, t1, t2, inv_d, tmp
-        cdef double v0x, v0y, v0z, e1x, e1y, e1z, e2x, e2y, e2z
-        cdef double pvecx, pvecy, pvecz, tvecx, tvecy, tvecz, qvecx, qvecy, qvecz
-        cdef double det, inv_det, u, v, t, hx, hy, hz, z_ndc, cross_h
-        cdef double best_z = max_z, minz = 2.0
-        cdef bint hit = False
-        cdef unsigned int i0, i1, i2
+        cdef double ox, oy, oz, dx, dy, dz, inv_dx = 0.0, inv_dy = 0.0, inv_dz = 0.0
+        cdef double ray_tmin, ray_tmax, w_n, w_f, denom, root_t, tl, tr
+        cdef double hit_z = 0.0, hit_t = 0.0, best_z = max_z, minz = 2.0
+        cdef bint hit = False, monotonic_t, hit_l, hit_r
         cdef Point3 *pts = self.point
         cdef unsigned int *tris = self.triangle
+        cdef BVHNode *node
+        cdef BVHNode root_box
+        cdef int bvh_stack[64]
+        cdef double t_stack[64]
         cdef Matrix inv
 
         if cull_face == "ccw":
@@ -325,121 +689,75 @@ cdef class Mesh3(Mesh):
         if dx * dx + dy * dy + dz * dz < 1e-24:
             return None
 
+        if fabs(dx) >= 1e-12:
+            inv_dx = 1.0 / dx
+        if fabs(dy) >= 1e-12:
+            inv_dy = 1.0 / dy
+        if fabs(dz) >= 1e-12:
+            inv_dz = 1.0 / dz
+
+        # When both near and mid clip weights are positive, z_ndc increases strictly with ray t >= 0.
+        monotonic_t = (nw > 0.0 and fw > 0.0)
+        ray_tmin = -1e-4 if monotonic_t else -1e30
+        ray_tmax = 1e30
+        if monotonic_t and max_z < 1.0:
+            w_n = 1.0 / nw
+            w_f = 1.0 / fw
+            denom = (1.0 + max_z) * w_n - max_z * w_f
+            if denom > 1e-12:
+                ray_tmax = ((1.0 + max_z) * w_n) / denom + 1e-4
+
         if self.bounds is not None:
-            tmin = -1e30
-            tmax = 1e30
-            if fabs(dx) < 1e-12:
-                if ox < bx0 - 1e-5 or ox > bx1 + 1e-5:
-                    return None
-            else:
-                inv_d = 1.0 / dx
-                t1 = (bx0 - 1e-5 - ox) * inv_d
-                t2 = (bx1 + 1e-5 - ox) * inv_d
-                if t1 > t2:
-                    tmp = t1; t1 = t2; t2 = tmp
-                if t1 > tmin: tmin = t1
-                if t2 < tmax: tmax = t2
-                if tmin > tmax:
-                    return None
+            root_box.minx = <float> bx0; root_box.miny = <float> by0; root_box.minz = <float> bz0
+            root_box.maxx = <float> bx1; root_box.maxy = <float> by1; root_box.maxz = <float> bz1
+            if not _ray_box_hit(&root_box, ox, oy, oz, dx, dy, dz, inv_dx, inv_dy, inv_dz, ray_tmin, ray_tmax, &root_t):
+                return None
 
-            if fabs(dy) < 1e-12:
-                if oy < by0 - 1e-5 or oy > by1 + 1e-5:
-                    return None
-            else:
-                inv_d = 1.0 / dy
-                t1 = (by0 - 1e-5 - oy) * inv_d
-                t2 = (by1 + 1e-5 - oy) * inv_d
-                if t1 > t2:
-                    tmp = t1; t1 = t2; t2 = tmp
-                if t1 > tmin: tmin = t1
-                if t2 < tmax: tmax = t2
-                if tmin > tmax:
-                    return None
-
-            if fabs(dz) < 1e-12:
-                if oz < bz0 - 1e-5 or oz > bz1 + 1e-5:
-                    return None
-            else:
-                inv_d = 1.0 / dz
-                t1 = (bz0 - 1e-5 - oz) * inv_d
-                t2 = (bz1 + 1e-5 - oz) * inv_d
-                if t1 > t2:
-                    tmp = t1; t1 = t2; t2 = tmp
-                if t1 > tmin: tmin = t1
-                if t2 < tmax: tmax = t2
-                if tmin > tmax:
-                    return None
-
-        for i in range(self.triangles):
-            i0 = tris[i * 3]
-            i1 = tris[i * 3 + 1]
-            i2 = tris[i * 3 + 2]
-            if i0 >= <unsigned int> self.points or i1 >= <unsigned int> self.points or i2 >= <unsigned int> self.points:
-                continue
-
-            v0x = pts[i0].x
-            v0y = pts[i0].y
-            v0z = pts[i0].z
-            e1x = pts[i1].x - v0x
-            e1y = pts[i1].y - v0y
-            e1z = pts[i1].z - v0z
-            e2x = pts[i2].x - v0x
-            e2y = pts[i2].y - v0y
-            e2z = pts[i2].z - v0z
-
-            pvecx = dy * e2z - dz * e2y
-            pvecy = dz * e2x - dx * e2z
-            pvecz = dx * e2y - dy * e2x
-            det = e1x * pvecx + e1y * pvecy + e1z * pvecz
-            if fabs(det) < 1e-12:
-                continue
-
-            inv_det = 1.0 / det
-            tvecx = ox - v0x
-            tvecy = oy - v0y
-            tvecz = oz - v0z
-            u = (tvecx * pvecx + tvecy * pvecy + tvecz * pvecz) * inv_det
-            if u < -1e-6 or u > 1.0 + 1e-6:
-                continue
-
-            qvecx = tvecy * e1z - tvecz * e1y
-            qvecy = tvecz * e1x - tvecx * e1z
-            qvecz = tvecx * e1y - tvecy * e1x
-            v = (dx * qvecx + dy * qvecy + dz * qvecz) * inv_det
-            if v < -1e-6 or u + v > 1.0 + 1e-6:
-                continue
-
-            t = (e2x * qvecx + e2y * qvecy + e2z * qvecz) * inv_det
-            hx = ox + t * dx
-            hy = oy + t * dy
-            hz = oz + t * dz
-
-            transform.transform4(&px, &py, &pz, &pw, <float> hx, <float> hy, <float> hz, 1.0)
-            if pw <= 1e-6:
-                continue
-
-            z_ndc = pz / pw
-            if z_ndc < -1.0 or z_ndc > 1.0 or z_ndc >= best_z:
-                continue
-
-            if cull_mode != 0:
-                transform.transform4(&ax0, &ay0, &az0, &aw0, pts[i0].x, pts[i0].y, pts[i0].z, 1.0)
-                transform.transform4(&ax1, &ay1, &az1, &aw1, pts[i1].x, pts[i1].y, pts[i1].z, 1.0)
-                transform.transform4(&ax2, &ay2, &az2, &aw2, pts[i2].x, pts[i2].y, pts[i2].z, 1.0)
-                cross_h = (
-                    <double> ax0 * (<double> ay1 * aw2 - <double> aw1 * ay2)
-                    - <double> ay0 * (<double> ax1 * aw2 - <double> aw1 * ax2)
-                    + <double> aw0 * (<double> ax1 * ay2 - <double> ay1 * ax2)
-                )
-                if cull_mode == 1 and cross_h <= 0.0:
+        if self._ensure_bvh():
+            if not _ray_box_hit(&self.bvh_nodes[0], ox, oy, oz, dx, dy, dz, inv_dx, inv_dy, inv_dz, ray_tmin, ray_tmax, &root_t):
+                return None
+            bvh_stack[0] = 0
+            t_stack[0] = root_t
+            sp = 1
+            while sp > 0:
+                sp -= 1
+                if t_stack[sp] > ray_tmax:
                     continue
-                if cull_mode == 2 and cross_h >= 0.0:
-                    continue
-
-            if any_hit:
-                return z_ndc
-            best_z = z_ndc
-            hit = True
+                node = &self.bvh_nodes[bvh_stack[sp]]
+                if node.count > 0:
+                    for k in range(node.left, node.left + node.count):
+                        if _ray_triangle_hit(pts, self.points, tris, <int> self.bvh_tris[k], transform, cull_mode,
+                                ox, oy, oz, dx, dy, dz, best_z, &hit_z, &hit_t):
+                            if any_hit:
+                                return hit_z
+                            best_z = hit_z
+                            if monotonic_t and hit_t + 1e-4 < ray_tmax:
+                                ray_tmax = hit_t + 1e-4
+                            hit = True
+                else:
+                    hit_l = _ray_box_hit(&self.bvh_nodes[node.left], ox, oy, oz, dx, dy, dz,
+                        inv_dx, inv_dy, inv_dz, ray_tmin, ray_tmax, &tl)
+                    hit_r = _ray_box_hit(&self.bvh_nodes[node.right], ox, oy, oz, dx, dy, dz,
+                        inv_dx, inv_dy, inv_dz, ray_tmin, ray_tmax, &tr)
+                    if hit_l and hit_r:
+                        if tl <= tr:
+                            bvh_stack[sp] = node.right; t_stack[sp] = tr; sp += 1
+                            bvh_stack[sp] = node.left; t_stack[sp] = tl; sp += 1
+                        else:
+                            bvh_stack[sp] = node.left; t_stack[sp] = tl; sp += 1
+                            bvh_stack[sp] = node.right; t_stack[sp] = tr; sp += 1
+                    elif hit_l:
+                        bvh_stack[sp] = node.left; t_stack[sp] = tl; sp += 1
+                    elif hit_r:
+                        bvh_stack[sp] = node.right; t_stack[sp] = tr; sp += 1
+        else:
+            for i in range(self.triangles):
+                if _ray_triangle_hit(pts, self.points, tris, i, transform, cull_mode,
+                        ox, oy, oz, dx, dy, dz, best_z, &hit_z, &hit_t):
+                    if any_hit:
+                        return hit_z
+                    best_z = hit_z
+                    hit = True
 
         if hit:
             return best_z

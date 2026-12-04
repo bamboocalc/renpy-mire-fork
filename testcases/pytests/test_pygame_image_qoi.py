@@ -148,3 +148,14 @@ def test_large_image_matches_sdl_image():
     rng = random.Random(1)
     data = header(640, 360) + random_chunks(rng, 200000) + bytes(7) + b"\x01"
     assert assert_same_as_sdl_image(data)[0] == (640, 360)
+
+
+def test_qoi_opaque_flag_reflects_decoded_alpha():
+    """A 3-channel QOI file with transparent pixels must not be marked opaque."""
+    opaque_rgb = header(2, 1, channels=3) + bytes((0xFE, 10, 20, 30, 0xC0)) + bytes(7) + b"\x01"
+    trans_rgba_op = header(1, 1, channels=3) + bytes((0xFF, 200, 100, 50, 0)) + bytes(7) + b"\x01"
+    trans_index_op = header(1, 1, channels=3) + bytes((0x00,)) + bytes(7) + b"\x01"
+
+    assert pygame.image.load(io.BytesIO(opaque_rgb), "a.qoi").opaque is True
+    assert pygame.image.load(io.BytesIO(trans_rgba_op), "b.qoi").opaque is False
+    assert pygame.image.load(io.BytesIO(trans_index_op), "c.qoi").opaque is False

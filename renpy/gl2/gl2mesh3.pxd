@@ -29,12 +29,32 @@ cdef struct Point3:
     float y
     float z
 
+cdef struct BVHNode:
+    float minx
+    float miny
+    float minz
+    float maxx
+    float maxy
+    float maxz
+    int left
+    int right
+    int count
+
 cdef class Mesh3(Mesh):
 
     # The geometry of the points.
     cdef Point3 *point
 
     cdef public object bounds
+
+    # Lazily built flat-array AABB BVH for ray_hit().
+    cdef BVHNode *bvh_nodes
+    cdef unsigned int *bvh_tris
+    cdef int bvh_node_count
+    cdef unsigned int bvh_point_version
+    cdef unsigned int bvh_triangle_version
+
+    cdef bint _ensure_bvh(self) noexcept
 
     cpdef bint is_visible(self, Matrix transform)
 

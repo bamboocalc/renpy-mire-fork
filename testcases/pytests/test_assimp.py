@@ -1482,3 +1482,49 @@ def test_preload_retains_model_rendered_before_finish_predict(model_cache):
     assimp.new_predicted.add(model)
     assimp.preload()
     assert model_cache.get(model.cache_key) is data
+
+
+def test_reset_predict_and_late_rendered_do_not_pin_dead_models(model_cache, mocker):
+    """reset_predict clears stale frame-1 refs and post-finish_predict renders do not pin dead models."""
+    import gc
+    import weakref
+
+    assimp.reset_predict()
+    first = assimp.GLTFModel("transient-a.glb", shader="renpy.gltf.pbr")
+    assimp.new_predicted.add(first)
+    assimp.reset_predict()
+    assert first not in assimp.new_predicted
+
+    assimp.finish_predict()
+    late = assimp.GLTFModel("transient-b.glb", shader="renpy.gltf.pbr")
+    data = assimp.ModelData()
+    data.mesh_info = []
+    data.blit_info = []
+    model_cache[late.cache_key] = data
+    mocker.patch.object(renpy.display.im.cache, "get_textures")
+    late.render(100, 100, 0.0, 0.0)
+    ref = weakref.ref(late)
+    del late
+    gc.collect()
+    assert ref() is None
+
+
+def test_dof_focus_delegates_to_source(mocker):
+    """GLTFDepthOfField routes focus through its GLTFScene source, not the guard-expanded depth target."""
+    scene_render = Render(880, 660)
+    source_render = Render(800, 600)
+    source_render.add_uniform("u_gltf_scene_depth", scene_render)
+    source_render.add_uniform("u_gltf_output_mask", Render(880, 660))
+    source_render.add_uniform("u_gltf_output_region", (0.05, 0.05, 0.9, 0.9))
+    source_render.add_uniform("u_gltf_depth_inverse", IDENTITY)
+    source_render.add_uniform("u_gltf_depth_perspective", 1.0)
+    source_render.add_uniform("u_gltf_depth_scale", 1.0)
+    source_render.add_uniform("u_gltf_exposure", 1.0)
+    source_render.add_uniform("u_gltf_tone_mapping", 1.0)
+
+    child = renpy.display.layout.Null()
+    mocker.patch.object(renpy.display.render, "render", return_value=source_render)
+    rv = assimp.GLTFDepthOfField(child).render(800, 600, 0.0, 0.0)
+    assert rv.children[0][0] is scene_render
+    assert rv.children[0][3] is False
+    assert rv.pass_focuses == [source_render]

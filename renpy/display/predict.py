@@ -153,6 +153,7 @@ def reset():
     del predicted_displayables[:]
     del pending[:]
     del screens[:]
+    renpy.gl2.assimp.reset_predict()
 
 
 # The last time we paused prediction. We do so every .1ms.

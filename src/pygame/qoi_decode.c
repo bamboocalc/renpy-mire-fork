@@ -16,9 +16,10 @@ typedef union {
 #define QOI_PADDING_SIZE 8
 #define QOI_PIXELS_MAX 400000000u
 
-void Pygame_SDL3_DecodeQOI(const Uint8 *bytes, size_t size, Uint8 *pixels, size_t length) {
+int Pygame_SDL3_DecodeQOI(const Uint8 *bytes, size_t size, Uint8 *pixels, size_t length) {
     QOIPixel index[64];
     QOIPixel px;
+    Uint8 alpha_and = 255;
     Uint8 *out = pixels;
     Uint8 *end = pixels + length;
     const Uint8 *p = bytes + QOI_HEADER_SIZE;
@@ -35,6 +36,7 @@ void Pygame_SDL3_DecodeQOI(const Uint8 *bytes, size_t size, Uint8 *pixels, size_
 
         if (p >= chunks_end) {
             /* qoi.h repeats the last pixel once the chunks run out. */
+            alpha_and &= px.c[3];
             for (; out < end; out += 4) {
                 memcpy(out, &px, 4);
             }
@@ -64,6 +66,7 @@ void Pygame_SDL3_DecodeQOI(const Uint8 *bytes, size_t size, Uint8 *pixels, size_
             size_t i;
 
             index[QOI_HASH(px)] = px;
+            alpha_and &= px.c[3];
 
             if (n > left) {
                 n = left;
@@ -89,17 +92,21 @@ void Pygame_SDL3_DecodeQOI(const Uint8 *bytes, size_t size, Uint8 *pixels, size_
         }
 
         index[QOI_HASH(px)] = px;
+        alpha_and &= px.c[3];
         memcpy(out, &px, 4);
         out += 4;
     }
+
+    return alpha_and == 255;
 }
 
-SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *src) {
+SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *src, int *opaque) {
     size_t size;
     Uint8 *data;
     Uint8 *pixels;
     unsigned width, height, channels, colorspace;
     size_t length;
+    int is_opaque;
     SDL_Surface *surface;
 
     data = (Uint8 *) SDL_LoadFile_IO(src, &size, false);
@@ -137,13 +144,17 @@ SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *src) {
         return NULL;
     }
 
-    Pygame_SDL3_DecodeQOI(data, size, pixels, length);
+    is_opaque = Pygame_SDL3_DecodeQOI(data, size, pixels, length);
     SDL_free(data);
 
     surface = SDL_CreateSurfaceFrom((int) width, (int) height, SDL_PIXELFORMAT_RGBA32, pixels, (int) (width * 4));
     if (!surface) {
         SDL_free(pixels);
         return NULL;
+    }
+
+    if (opaque != NULL) {
+        *opaque = is_opaque;
     }
 
     /* SDL frees the pixels with the surface, as it does for SDL_image's QOI surfaces. */

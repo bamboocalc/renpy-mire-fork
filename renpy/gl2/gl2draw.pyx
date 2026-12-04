@@ -2424,7 +2424,7 @@ cdef class GL2DrawingContext:
                         background = background.cached_texture
                     standard = all(shader in ("renpy.geometry", "renpy.texture", "renpy.alpha", "renpy.matrixcolor",
                         "renpy.gltf.pbr", "renpy.gltf.specular", "renpy.gltf.clearcoat", "renpy.gltf.sheen",
-                        "renpy.gltf.cascades", "renpy.gltf.colored_shadows", "renpy.gltf.caustics")
+                        "renpy.gltf.reveal", "renpy.gltf.cascades", "renpy.gltf.colored_shadows", "renpy.gltf.caustics")
                         for shader in ctx.shaders)
                     smooth = standard and (ctx.uniforms.get("u_material_roughnessfactor", 1) == 0
                         or ctx.uniforms.get("u_material_ior", 1.5) == 1)

@@ -647,12 +647,25 @@ def unproject_matrix(Matrix m, double sx, double sy):
     return None
 
 
+cdef inline bint is_non_focus_gltf_pass(dict props):
+    if props is None:
+        return False
+    gp = props.get("gltf_pass")
+    return gp is not None and gp != "transparency_copy" and gp != "depth_of_field"
+
+
 cdef bint render_has_mesh3(Render r):
+    if is_non_focus_gltf_pass(r.properties):
+        return False
     if r.mesh is not None and r.mesh is not True and hasattr(r.mesh, "ray_hit"):
         return True
-    for child, _xo, _yo, _focus, _main in r.children:
-        if isinstance(child, Render) and render_has_mesh3(<Render> child):
+    for child, _xo, _yo, focus, _main in r.children:
+        if focus and isinstance(child, Render) and render_has_mesh3(<Render> child):
             return True
+    if r.pass_focuses:
+        for child in r.pass_focuses:
+            if isinstance(child, Render) and render_has_mesh3(<Render> child):
+                return True
     return False
 
 
@@ -666,9 +679,22 @@ cdef object mesh_tree_ray_hit(Render r, Matrix transform, double sx, double sy, 
     cdef object hit_z, child_hit, best_z = None
     cdef float child_det = det_sign
     cdef Matrix child_transform
+    cdef double lx, ly, lz
+
+    if r.xclipping or r.yclipping:
+        if transform is IDENTITY:
+            lx = sx
+            ly = sy
+        elif not unproject_plane(transform, sx, sy, &lx, &ly, &lz):
+            return None
+
+        if r.xclipping and (lx < 0 or lx >= r.width):
+            return None
+        if r.yclipping and (ly < 0 or ly >= r.height):
+            return None
 
     if props is not None:
-        if props.get("gltf_pass"):
+        if is_non_focus_gltf_pass(props):
             return None
         cf = props.get("cull_face", False)
         if cf is not False:
@@ -690,8 +716,8 @@ cdef object mesh_tree_ray_hit(Render r, Matrix transform, double sx, double sy, 
         if hit_z is not None:
             best_z = hit_z
 
-    for child, xo, yo, _focus, _main in r.children:
-        if not isinstance(child, Render):
+    for child, xo, yo, focus, _main in r.children:
+        if not focus or not isinstance(child, Render):
             continue
         child_transform = transform
         if xo or yo:
@@ -702,43 +728,143 @@ cdef object mesh_tree_ray_hit(Render r, Matrix transform, double sx, double sy, 
         if child_hit is not None and (best_z is None or child_hit < best_z):
             best_z = child_hit
 
+    if r.pass_focuses:
+        child_transform = transform
+        if (r.reverse is not None) and (r.reverse is not IDENTITY):
+            child_transform = child_transform * r.reverse
+        for child in r.pass_focuses:
+            if isinstance(child, Render):
+                child_hit = mesh_tree_ray_hit(<Render> child, child_transform, sx, sy, local_cull, child_det)
+                if child_hit is not None and (best_z is None or child_hit < best_z):
+                    best_z = child_hit
+
     return best_z
 
 
+cdef inline float _clip_plane_dist(float z, float w, int plane) noexcept:
+    if plane == 0:
+        return w - 1e-6
+    elif plane == 1:
+        return z + w
+    else:
+        return w - z
+
+
+cdef int _clip_poly_plane(
+        int n,
+        const float *ix, const float *iy, const float *iz, const float *iw,
+        float *ox, float *oy, float *oz, float *ow,
+        int plane) noexcept:
+    cdef int i, j, out_n = 0
+    cdef float da, db, t
+
+    for i in range(n):
+        j = i + 1 if i + 1 < n else 0
+        da = _clip_plane_dist(iz[i], iw[i], plane)
+        db = _clip_plane_dist(iz[j], iw[j], plane)
+        if da >= 0.0:
+            ox[out_n] = ix[i]; oy[out_n] = iy[i]; oz[out_n] = iz[i]; ow[out_n] = iw[i]
+            out_n += 1
+        if (da >= 0.0) != (db >= 0.0):
+            t = da / (da - db)
+            ox[out_n] = ix[i] + t * (ix[j] - ix[i])
+            oy[out_n] = iy[i] + t * (iy[j] - iy[i])
+            oz[out_n] = iz[i] + t * (iz[j] - iz[i])
+            ow[out_n] = iw[i] + t * (iw[j] - iw[i])
+            out_n += 1
+
+    return out_n
+
+
+cdef inline void _acc_screen_point(list acc, double vx, double vy):
+    if acc[4] == 0:
+        acc[0] = acc[2] = vx
+        acc[1] = acc[3] = vy
+    else:
+        if vx < acc[0]: acc[0] = vx
+        if vx > acc[2]: acc[2] = vx
+        if vy < acc[1]: acc[1] = vy
+        if vy > acc[3]: acc[3] = vy
+    acc[4] += 1
+
+
+cdef void _clip_segment_and_acc(
+        float ax, float ay, float az, float aw,
+        float bx, float by, float bz, float bw,
+        list acc):
+    cdef int plane
+    cdef float da, db, t
+
+    for plane in range(3):
+        da = _clip_plane_dist(az, aw, plane)
+        db = _clip_plane_dist(bz, bw, plane)
+        if da < 0.0 and db < 0.0:
+            return
+        if da < 0.0:
+            t = da / (da - db)
+            ax += t * (bx - ax); ay += t * (by - ay); az += t * (bz - az); aw += t * (bw - aw)
+        elif db < 0.0:
+            t = da / (da - db)
+            bx = ax + t * (bx - ax); by = ay + t * (by - ay); bz = az + t * (bz - az); bw = aw + t * (bw - aw)
+
+    if aw > 1e-7:
+        _acc_screen_point(acc, <double> ax / aw, <double> ay / aw)
+    if bw > 1e-7:
+        _acc_screen_point(acc, <double> bx / bw, <double> by / bw)
+
+
 cdef object project_rect_bounds(Matrix transform, double x0, double y0, double x1, double y1):
-    cdef float px, py, pz, pw
+    cdef float ax[8]
+    cdef float ay[8]
+    cdef float az[8]
+    cdef float aw[8]
+    cdef float bx[8]
+    cdef float by[8]
+    cdef float bz[8]
+    cdef float bw[8]
     cdef double vx, vy, minx = 0.0, maxx = 0.0, miny = 0.0, maxy = 0.0
-    cdef int i, count = 0
+    cdef int n, i
 
-    for i in range(4):
-        transform.transform4(&px, &py, &pz, &pw,
-            <float> (x1 if i & 1 else x0),
-            <float> (y1 if i & 2 else y0),
-            0.0, 1.0)
-        # Corners outside the depth range are clipped, as in unproject_plane.
-        if pw > 1e-6 and -pw <= pz <= pw:
-            vx = px / pw
-            vy = py / pw
-            if count == 0:
-                minx = maxx = vx
-                miny = maxy = vy
-            else:
-                if vx < minx: minx = vx
-                if vx > maxx: maxx = vx
-                if vy < miny: miny = vy
-                if vy > maxy: maxy = vy
-            count += 1
+    transform.transform4(&ax[0], &ay[0], &az[0], &aw[0], <float> x0, <float> y0, 0.0, 1.0)
+    transform.transform4(&ax[1], &ay[1], &az[1], &aw[1], <float> x1, <float> y0, 0.0, 1.0)
+    transform.transform4(&ax[2], &ay[2], &az[2], &aw[2], <float> x1, <float> y1, 0.0, 1.0)
+    transform.transform4(&ax[3], &ay[3], &az[3], &aw[3], <float> x0, <float> y1, 0.0, 1.0)
 
-    if count == 0:
+    # Clip the quad in homogeneous clip space against w > 0, near (z >= -w), and far (z <= w).
+    n = _clip_poly_plane(4, ax, ay, az, aw, bx, by, bz, bw, 0)
+    if n == 0:
         return None
+    n = _clip_poly_plane(n, bx, by, bz, bw, ax, ay, az, aw, 1)
+    if n == 0:
+        return None
+    n = _clip_poly_plane(n, ax, ay, az, aw, bx, by, bz, bw, 2)
+    if n == 0:
+        return None
+
+    minx = maxx = <double> bx[0] / bw[0]
+    miny = maxy = <double> by[0] / bw[0]
+    for i in range(1, n):
+        vx = <double> bx[i] / bw[i]
+        vy = <double> by[i] / bw[i]
+        if vx < minx: minx = vx
+        if vx > maxx: maxx = vx
+        if vy < miny: miny = vy
+        if vy > maxy: maxy = vy
+
     return (minx, miny, maxx, maxy)
 
 
 cdef void collect_mesh3_screen_bounds(Render r, Matrix transform, list acc):
     cdef float px, py, pz, pw
-    cdef double vx, vy
-    cdef int i
+    cdef float cx[8]
+    cdef float cy[8]
+    cdef float cz[8]
+    cdef float cw[8]
+    cdef int i, j, bit
     cdef Matrix child_transform, mesh_transform
+
+    if is_non_focus_gltf_pass(r.properties):
+        return
 
     if r.mesh is not None and r.mesh is not True and hasattr(r.mesh, "ray_hit"):
         mesh_transform = transform
@@ -748,41 +874,24 @@ cdef void collect_mesh3_screen_bounds(Render r, Matrix transform, list acc):
         if bounds is not None:
             x0, y0, z0, x1, y1, z1 = bounds
             for i in range(8):
-                mesh_transform.transform4(&px, &py, &pz, &pw,
+                mesh_transform.transform4(&cx[i], &cy[i], &cz[i], &cw[i],
                     <float> (x1 if i & 1 else x0),
                     <float> (y1 if i & 2 else y0),
                     <float> (z1 if i & 4 else z0),
                     1.0)
-                if pw > 1e-6:
-                    vx = px / pw
-                    vy = py / pw
-                    if acc[4] == 0:
-                        acc[0] = acc[2] = vx
-                        acc[1] = acc[3] = vy
-                    else:
-                        if vx < acc[0]: acc[0] = vx
-                        if vx > acc[2]: acc[2] = vx
-                        if vy < acc[1]: acc[1] = vy
-                        if vy > acc[3]: acc[3] = vy
-                    acc[4] += 1
+            for i in range(8):
+                for bit in (1, 2, 4):
+                    if not (i & bit):
+                        j = i | bit
+                        _clip_segment_and_acc(cx[i], cy[i], cz[i], cw[i], cx[j], cy[j], cz[j], cw[j], acc)
         else:
             for pt in r.mesh.get_points():
                 mesh_transform.transform4(&px, &py, &pz, &pw, pt[0], pt[1], pt[2], 1.0)
-                if pw > 1e-6:
-                    vx = px / pw
-                    vy = py / pw
-                    if acc[4] == 0:
-                        acc[0] = acc[2] = vx
-                        acc[1] = acc[3] = vy
-                    else:
-                        if vx < acc[0]: acc[0] = vx
-                        if vx > acc[2]: acc[2] = vx
-                        if vy < acc[1]: acc[1] = vy
-                        if vy > acc[3]: acc[3] = vy
-                    acc[4] += 1
+                if pw > 1e-6 and -pw <= pz <= pw:
+                    _acc_screen_point(acc, <double> px / pw, <double> py / pw)
 
-    for child, xo, yo, _focus, _main in r.children:
-        if not isinstance(child, Render):
+    for child, xo, yo, focus, _main in r.children:
+        if not focus or not isinstance(child, Render):
             continue
         child_transform = transform
         if xo or yo:
@@ -791,32 +900,50 @@ cdef void collect_mesh3_screen_bounds(Render r, Matrix transform, list acc):
             child_transform = child_transform * r.reverse
         collect_mesh3_screen_bounds(<Render> child, child_transform, acc)
 
+    if r.pass_focuses:
+        child_transform = transform
+        if (r.reverse is not None) and (r.reverse is not IDENTITY):
+            child_transform = child_transform * r.reverse
+        for child in r.pass_focuses:
+            if isinstance(child, Render):
+                collect_mesh3_screen_bounds(<Render> child, child_transform, acc)
+
 
 cdef void _collect_projective_matrices(Render r, Matrix transform, bint in_projective, dict out_map):
     cdef bint local_projective = in_projective or is_projective_render(r)
-    cdef Render cur, rv_child
+    cdef bint has_inner_proj = False
+    cdef Render cur, rv_child, next_child
     cdef Matrix mc, child_transform
 
-    if (not local_projective) and (r.mesh is True) and len(r.children) == 1:
-        first_child = r.children[0][0]
-        if isinstance(first_child, Render) and is_projective_render(<Render> first_child):
-            local_projective = True
+    if is_non_focus_gltf_pass(r.properties):
+        return
 
-    if local_projective and r.render_of:
+    cur = r
+    mc = transform
+    if not is_projective_render(r):
+        # Unwrap internal single-child wrappers (mesh/mesh_pad, GLTFCamera viewport) owned by this displayable.
+        while len(cur.children) == 1 and cur.children[0][3] and isinstance(cur.children[0][0], Render):
+            next_child = <Render> cur.children[0][0]
+            if next_child.render_of:
+                break
+            cx = cur.children[0][1]
+            cy = cur.children[0][2]
+            if cx or cy:
+                mc = mc * Matrix.coffset(cx, cy, 0)
+            if (cur.reverse is not None) and (cur.reverse is not IDENTITY):
+                mc = mc * cur.reverse
+            cur = next_child
+            if is_projective_render(cur):
+                has_inner_proj = True
+                break
+
+    if has_inner_proj:
+        local_projective = True
+    elif local_projective:
         cur = r
         mc = transform
 
-        if (cur.mesh is True) and len(cur.children) == 1:
-            first_child = cur.children[0][0]
-            if isinstance(first_child, Render) and is_projective_render(<Render> first_child):
-                cx = cur.children[0][1]
-                cy = cur.children[0][2]
-                if cx or cy:
-                    mc = mc * Matrix.coffset(cx, cy, 0)
-                if (cur.reverse is not None) and (cur.reverse is not IDENTITY):
-                    mc = mc * cur.reverse
-                cur = <Render> first_child
-
+    if local_projective and r.render_of:
         if cur.matrix_kind == MATRIX_PROJECTION and cur.children:
             first_child = cur.children[0][0]
             cx = cur.children[0][1]
@@ -846,8 +973,8 @@ cdef void _collect_projective_matrices(Render r, Matrix transform, bint in_proje
         for obj in r.render_of:
             out_map[id(obj)] = (transform, mc)
 
-    for child, cx, cy, _focus, _main in r.children:
-        if not isinstance(child, Render):
+    for child, cx, cy, focus, _main in r.children:
+        if not focus or not isinstance(child, Render):
             continue
         child_transform = transform
         if cx or cy:
@@ -857,9 +984,12 @@ cdef void _collect_projective_matrices(Render r, Matrix transform, bint in_proje
         _collect_projective_matrices(<Render> child, child_transform, local_projective, out_map)
 
     if r.pass_focuses:
+        child_transform = transform
+        if (r.reverse is not None) and (r.reverse is not IDENTITY):
+            child_transform = child_transform * r.reverse
         for child in r.pass_focuses:
             if isinstance(child, Render):
-                _collect_projective_matrices(<Render> child, transform, local_projective, out_map)
+                _collect_projective_matrices(<Render> child, child_transform, local_projective, out_map)
 
 
 def get_projective_matrices(d):
@@ -880,6 +1010,8 @@ def get_projective_matrices(d):
 
 
 cdef bint has_mouse_target(Render r):
+    if is_non_focus_gltf_pass(r.properties):
+        return False
     if r.modal:
         return True
     if r.focuses:
@@ -904,12 +1036,30 @@ cdef inline void _claim_3d_focus(list best, object candidate, double z_ndc, bint
         best[2] = is_modal
 
 
-cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matrix transform,
-        bint has_depth, object cull_face, float det_sign, list best, list occluders):
+cdef bint _is_occluded(list occluders, double sx, double sy, double best_z):
+    # Targets drawn with depth_test=False claim at -2.0 and cannot be occluded by depth-tested scenery.
+    if best_z < -1.0:
+        return False
+    for owner, mesh_transform, face in occluders:
+        cached = mesh_hits.get(id(owner))
+        if cached is not None and cached[1] == face and cached[0] == mesh_transform:
+            # A nearest hit before the bound exists exactly when an any-hit query would find one.
+            if cached[2] is not None and cached[2] < best_z - 1e-5:
+                return True
+        elif (<Render> owner).mesh.ray_hit(mesh_transform, sx, sy, face, best_z - 1e-5, True) is not None:
+            return True
+    return False
 
-    cdef double lx, ly, lz, cx, cy, cz
+
+cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matrix transform,
+        bint has_depth, bint depth_test, object cull_face, float det_sign, bint visible,
+        list best, list occluders):
+
+    cdef double lx, ly, lz, cx, cy, cz, claim_z
     cdef bint has_local = False
     cdef bint local_depth = has_depth
+    cdef bint local_depth_test = depth_test
+    cdef bint local_visible = visible and (r.alpha > 0.0)
     cdef bint opened_depth = False
     cdef bint mask_is_mesh, auto_mesh
     cdef list active_best = best
@@ -940,7 +1090,7 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
             return
 
     if props is not None:
-        if props.get("gltf_pass"):
+        if is_non_focus_gltf_pass(props):
             return
         if (not has_depth) and props.get("depth", False):
             # A depth buffer cannot occlude UI in another buffer.
@@ -950,6 +1100,9 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
             opened_depth = True
             active_best = [ None, 2.0, False ]
             occluders = [ ]
+        dt = props.get("depth_test", None)
+        if dt is not None:
+            local_depth_test = bool(dt)
         cf = props.get("cull_face", False)
         if cf is not False:
             local_cull = cf
@@ -966,10 +1119,10 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
 
     # Intersect scenery only once the nearest candidate at this pixel is known.
     # shortcut: alpha-masked scenery never occludes, as picking can't sample its texture; sample the mask at the hit to block clicks on solid parts.
-    if (local_depth and r.mesh is not None and r.mesh is not True
+    if (local_depth and local_depth_test and local_visible and r.mesh is not None and r.mesh is not True
             and hasattr(r.mesh, "ray_hit")
             and not (props is not None and props.get("transparent", False))
-            and not (r.uniforms is not None and r.uniforms.get("u_material_gltf_alphamode", 0.0) == 1.0)):
+            and not (r.uniforms is not None and r.uniforms.get("u_material_gltf_alphamode", 0.0) >= 0.5)):
         mesh_transform = transform
         if (r.reverse is not None) and (r.reverse is not IDENTITY):
             mesh_transform = mesh_transform * r.reverse
@@ -977,9 +1130,13 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
         occluders.append((r, mesh_transform, eff_cull))
 
     if r.pass_focuses:
+        child_transform = transform
+        if (r.reverse is not None) and (r.reverse is not IDENTITY):
+            child_transform = child_transform * r.reverse
         for child in reversed(r.pass_focuses):
             if isinstance(child, Render):
-                _focus_at_point_3d(<Render> child, sx, sy, screen, transform, local_depth, local_cull, det_sign, active_best, occluders)
+                _focus_at_point_3d(<Render> child, sx, sy, screen, child_transform,
+                    local_depth, local_depth_test, local_cull, child_det, local_visible, active_best, occluders)
                 if (not local_depth) and (active_best[0] is not None or active_best[2]):
                     break
 
@@ -994,7 +1151,8 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
             if (r.reverse is not None) and (r.reverse is not IDENTITY):
                 child_transform = child_transform * r.reverse
 
-            _focus_at_point_3d(<Render> child, sx, sy, screen, child_transform, local_depth, local_cull, child_det, active_best, occluders)
+            _focus_at_point_3d(<Render> child, sx, sy, screen, child_transform,
+                local_depth, local_depth_test, local_cull, child_det, local_visible, active_best, occluders)
 
             if (not local_depth) and (active_best[0] is not None or active_best[2]):
                 break
@@ -1021,7 +1179,8 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
                     mesh_det = child_det
                 hit_z = mesh_tree_ray_hit(mesh_root, mesh_transform, sx, sy, local_cull, mesh_det)
                 if hit_z is not None:
-                    _claim_3d_focus(active_best, (d, arg, screen), hit_z, False, local_depth)
+                    claim_z = -2.0 if (local_depth and not local_depth_test) else hit_z
+                    _claim_3d_focus(active_best, (d, arg, screen), claim_z, False, local_depth)
             else:
                 if not has_local:
                     if transform is IDENTITY:
@@ -1053,15 +1212,18 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
                         if cy < 0 or cy >= mask.height:
                             continue
                         if mask.is_pixel_opaque(cx, cy):
-                            _claim_3d_focus(active_best, (d, arg, screen), cz, False, local_depth)
+                            claim_z = -2.0 if (local_depth and not local_depth_test) else cz
+                            _claim_3d_focus(active_best, (d, arg, screen), claim_z, False, local_depth)
                     else:
                         mask_result = mask(cx, cy)
                         if callable(mask_result):
                             mask_result = mask_result(cx, cy, w - mx, h - my)
                         if mask_result:
-                            _claim_3d_focus(active_best, (d, arg, screen), cz, False, local_depth)
+                            claim_z = -2.0 if (local_depth and not local_depth_test) else cz
+                            _claim_3d_focus(active_best, (d, arg, screen), claim_z, False, local_depth)
                 elif xo <= lx < xo + w and yo <= ly < yo + h:
-                    _claim_3d_focus(active_best, (d, arg, screen), lz, False, local_depth)
+                    claim_z = -2.0 if (local_depth and not local_depth_test) else lz
+                    _claim_3d_focus(active_best, (d, arg, screen), claim_z, False, local_depth)
 
             if (not local_depth) and (active_best[0] is not None or active_best[2]):
                 break
@@ -1083,17 +1245,12 @@ cdef void _focus_at_point_3d(Render r, double sx, double sy, object screen, Matr
                 mw = None
                 mh = None
             if renpy.display.layout.check_modal(r.modal, None, lx, ly, mw, mh):
-                _claim_3d_focus(active_best, None, lz, True, local_depth)
+                claim_z = -2.0 if (local_depth and not local_depth_test) else lz
+                _claim_3d_focus(active_best, None, claim_z, True, local_depth)
 
     if opened_depth and (active_best[0] is not None or active_best[2]):
-        for owner, mesh_transform, face in occluders:
-            cached = mesh_hits.get(id(owner))
-            if cached is not None and cached[1] == face and cached[0] == mesh_transform:
-                # A nearest hit before the bound exists exactly when an any-hit query would find one.
-                if cached[2] is not None and cached[2] < active_best[1] - 1e-5:
-                    return
-            elif (<Render> owner).mesh.ray_hit(mesh_transform, sx, sy, face, active_best[1] - 1e-5, True) is not None:
-                return
+        if _is_occluded(occluders, sx, sy, active_best[1]):
+            return
         _claim_3d_focus(best, active_best[0], active_best[1], active_best[2], False)
     elif r.modal and has_depth and active_best[1] < 2.0:
         _claim_3d_focus(best, active_best[0], active_best[1], active_best[2], True)
@@ -1827,6 +1984,9 @@ cdef class Render:
         cdef Render mesh_root
         cdef Matrix mesh_transform
 
+        if is_non_focus_gltf_pass(self.properties):
+            return
+
         if self.focus_screen is not None:
             screen = self.focus_screen
 
@@ -1964,13 +2124,27 @@ cdef class Render:
             child.take_focuses(cminx, cminy, cmaxx, cmaxy, child_transform, screen, focuses)
 
         if self.pass_focuses:
+            child_transform = transform
+            if (self.reverse is not None) and (self.reverse is not IDENTITY):
+                child_transform = child_transform * self.reverse
             for child in self.pass_focuses:
-                child.take_focuses(cminx, cminy, cmaxx, cmaxy, transform, screen, focuses)
+                child.take_focuses(cminx, cminy, cmaxx, cmaxy, child_transform, screen, focuses)
 
     def focus_at_point(self, x, y, screen): #@DuplicatedSignature
         """
         This returns the focus of this object at the given point.
         """
+
+        return self._focus_at_point_2d(x, y, screen, False, True, None, True)
+
+    cdef _focus_at_point_2d(Render self, double x, double y, object screen,
+            bint has_depth, bint depth_test, object cull_face, bint visible):
+        cdef dict props = self.properties
+        cdef bint local_depth = has_depth
+        cdef bint local_depth_test = depth_test
+        cdef bint local_visible = visible and (self.alpha > 0.0)
+        cdef object local_cull = cull_face
+        cdef list best, occluders
 
         if self.focus_screen is not None:
             screen = self.focus_screen
@@ -1983,10 +2157,30 @@ cdef class Render:
             if y < 0 or y >= self.height:
                 return None
 
+        if props is not None:
+            if is_non_focus_gltf_pass(props):
+                return None
+            if props.get("depth", False):
+                local_depth = True
+            dt = props.get("depth_test", None)
+            if dt is not None:
+                local_depth_test = bool(dt)
+            cf = props.get("cull_face", False)
+            if cf is not False:
+                local_cull = cf
+
         if is_projective_render(self):
+            if local_depth and not has_mouse_target(self):
+                return None
             best = [ None, 2.0, False ]
+            occluders = [ ] if local_depth else None
             mesh_hits.clear()
-            _focus_at_point_3d(self, x, y, screen, IDENTITY, False, None, 1.0, best, None)
+            _focus_at_point_3d(self, x, y, screen, IDENTITY,
+                local_depth, local_depth_test, local_cull, 1.0, local_visible, best, occluders)
+            if local_depth and (best[0] is not None or best[2]):
+                if _is_occluded(occluders, x, y, best[1]):
+                    mesh_hits.clear()
+                    return None
             mesh_hits.clear()
             if best[0] is not None:
                 return best[0]
@@ -2000,8 +2194,13 @@ cdef class Render:
         rv = None
 
         if self.pass_focuses:
+            cx, cy = self.forward.transform(x, y) if self.forward else (x, y)
             for child in reversed(self.pass_focuses):
-                rv = child.focus_at_point(x, y, screen)
+                if isinstance(child, Render):
+                    rv = (<Render> child)._focus_at_point_2d(
+                        cx, cy, screen, local_depth, local_depth_test, local_cull, local_visible)
+                else:
+                    rv = child.focus_at_point(cx, cy, screen)
                 if rv is not None:
                     break
 
@@ -2018,7 +2217,8 @@ cdef class Render:
                 if self.forward:
                     cx, cy = self.forward.transform(cx, cy)
 
-                rv = child.focus_at_point(cx, cy, screen)
+                rv = (<Render> child)._focus_at_point_2d(
+                    cx, cy, screen, local_depth, local_depth_test, local_cull, local_visible)
                 if rv is not None:
                     break
 

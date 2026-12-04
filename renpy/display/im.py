@@ -132,6 +132,9 @@ class Cache:
         # Images dropped from preloading this tick because the cache was full.
         self.preload_dropped: set[ImageBase] = set()
 
+        # Incremented on full cache clear so in-flight decodes from before a reset aren't inserted.
+        self.clear_generation: int = 0
+
         # The size of the cache, in pixels.
         self.cache_limit = 0
 
@@ -230,23 +233,28 @@ class Cache:
         display is initialized.
         """
 
-        if not self.preload_thread:
-            return
+        if self.preload_thread and self.preload_thread.is_alive():
+            with self.preload_lock:
+                self.keep_preloading = False
+                self.preload_lock.notify()
 
-        if not self.preload_thread.is_alive():
-            return
+            self.preload_thread.join()
 
-        with self.preload_lock:
-            self.keep_preloading = False
-            self.preload_lock.notify()
+        with self.lock:
+            pool = self.decode_pool
+            self.decode_pool = None
+            self.decode_pool_workers = 0
 
-        self.preload_thread.join()
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
         self.clear()
 
     # Clears out the cache.
     def clear(self):
         with self.lock:
+            self.clear_generation += 1
+
             for ce in list(self.cache.values()):
                 self.kill(ce)
 
@@ -295,10 +303,10 @@ class Cache:
             filename, line = renpy.exports.get_filename_line()
             renpy.display.ic_log.write("%s %d", filename, line)
 
-    # The preload thread can deal with this update, so we don't need
-    # to lock things.
     def end_tick(self):
-        self.preloads.clear()
+        with self.lock:
+            self.preloads.clear()
+            self.added.clear()
 
     @staticmethod
     def _make_render(ce: "CacheEntry") -> "renpy.display.render.Render":
@@ -417,6 +425,38 @@ class Cache:
             return all(cls._texture_loaded(child) for child, _x, _y, _focus, _main in texture.children)
         return True
 
+    @classmethod
+    def _requeue_unloaded(cls, texture) -> bool:
+        """Re-adds any unloaded GLTexture inside `texture` to its TextureLoader upload queue."""
+
+        queued = False
+        if isinstance(texture, renpy.gl2.gl2texture.GLTexture):
+            return texture.requeue()
+        if isinstance(texture, renpy.gl2.gl2model.GL2Model):
+            for child in (texture.tex0, texture.tex1, texture.tex2, texture.tex3):
+                if child is not None:
+                    queued |= cls._requeue_unloaded(child)
+            if texture.uniforms:
+                for value in texture.uniforms.values():
+                    if isinstance(value, renpy.gl2.gl2texture.GLTexture):
+                        queued |= value.requeue()
+            return queued
+        if isinstance(texture, renpy.display.render.Render):
+            for child, _x, _y, _focus, _main in texture.children:
+                queued |= cls._requeue_unloaded(child)
+        return queued
+
+    def requeue_unloaded_textures(self):
+        """Re-enqueues kept unloaded textures after a non-reset resize empties the upload queue."""
+
+        queued = False
+        with self.lock:
+            for ce in self.cache.values():
+                if ce.texture is not None and not self._texture_loaded(ce.texture):
+                    queued |= self._requeue_unloaded(ce.texture)
+        if queued:
+            wake_texture_upload()
+
     def texture_ready(self, image: Any) -> bool:
         """
         Returns True when `image` can be bound without blocking on a decode or GPU upload.
@@ -426,11 +466,16 @@ class Cache:
         if not isinstance(image, ImageBase) or not image.cache:
             return True
 
-        ce = self.cache.get(image)
-        if ce is not None and ce.texture is not None:
-            return self._texture_loaded(ce.texture)
+        # Web has no background preload thread, so late renders outside a prediction pass must demand-load.
+        if renpy.emscripten and not self.in_preload_pass:
+            return True
 
-        return image in self.preload_blacklist or image in self.preload_dropped
+        with self.lock:
+            ce = self.cache.get(image)
+            if ce is not None and ce.texture is not None:
+                return self._texture_loaded(ce.texture)
+
+            return image in self.preload_blacklist or image in self.preload_dropped
 
     def _get(self, image: "ImageBase", predict: bool = False, texture: bool = False, render: bool = False) -> Any:
         if render:
@@ -462,6 +507,7 @@ class Cache:
                 ce = None
 
         # Otherwise, we load the image ourselves.
+        clear_gen = self.clear_generation
         if ce is None:
             started = time.perf_counter() if renpy.config.debug_image_cache else 0.0
             if not predict:
@@ -492,6 +538,9 @@ class Cache:
 
             if image.cache:
                 with self.lock:
+                    if predict and self.clear_generation != clear_gen:
+                        return None
+
                     if old_ce := self.cache.get(image):
                         self.cache_size -= old_ce.size()
 
@@ -535,6 +584,10 @@ class Cache:
 
                 ce.texture = renpy.display.draw.load_texture(texsurf, properties=properties)
 
+                if predict and self.clear_generation != clear_gen:
+                    self.kill(ce)
+                    return None
+
                 # This was loaded while predicting images for immediate use,
                 # so get it onto the GPU.
                 if not predict and renpy.display.draw is not None:
@@ -575,6 +628,7 @@ class Cache:
             if self.cache.get(ce.what) is ce:
                 del self.cache[ce.what]
                 self.cache_size -= ce.size()
+                self.added.discard(ce.what)
                 if renpy.config.debug_image_cache:
                     self.diagnostics["evictions"] += 1
 
@@ -651,19 +705,24 @@ class Cache:
         if not isinstance(im, ImageBase):
             return
 
-        if im in self.added:
-            return
+        requeued = False
+        with self.lock:
+            ce = self.cache.get(im, None)
 
-        self.added.add(im)
+            if ce and ce.texture is not None:
+                ce.time = self.time
+                in_cache = True
+                if not self._texture_loaded(ce.texture):
+                    requeued = self._requeue_unloaded(ce.texture)
+            elif im in self.added:
+                return
+            else:
+                self.added.add(im)
+                self.preloads.append(im)
+                in_cache = False
 
-        ce = self.cache.get(im, None)
-
-        if ce and ce.texture:
-            ce.time = self.time
-            in_cache = True
-        else:
-            self.preloads.append(im)
-            in_cache = False
+        if requeued:
+            wake_texture_upload()
 
         if not in_cache:
             with self.preload_lock:
@@ -696,22 +755,26 @@ class Cache:
         if self.decode_pool is not None:
             return self.decode_pool
 
-        num_threads = renpy.config.preload_threads
+        with self.lock:
+            if self.decode_pool is not None:
+                return self.decode_pool
 
-        # 0 means auto (use the CPU count minus 2, capped by config.preload_thread_autocap, and at least 1 thread).
-        # An unknown CPU count is treated as 1.
-        if num_threads == 0:
-            num_threads = min(((os.cpu_count() or 1) - 2), renpy.config.preload_thread_autocap)
-            num_threads = max(1, num_threads)
+            num_threads = renpy.config.preload_threads
 
-        # 1 means disabled
-        if num_threads <= 1:
-            return None
+            # 0 means auto (use the CPU count minus 2, capped by config.preload_thread_autocap, and at least 1 thread).
+            # An unknown CPU count is treated as 1.
+            if num_threads == 0:
+                num_threads = min(((os.cpu_count() or 1) - 2), renpy.config.preload_thread_autocap)
+                num_threads = max(1, num_threads)
 
-        self.decode_pool = ThreadPoolExecutor(max_workers=num_threads, thread_name_prefix="preload_decode")
-        self.decode_pool_workers = num_threads
+            # 1 means disabled
+            if num_threads <= 1:
+                return None
 
-        return self.decode_pool
+            self.decode_pool_workers = num_threads
+            self.decode_pool = ThreadPoolExecutor(max_workers=num_threads, thread_name_prefix="preload_decode")
+
+            return self.decode_pool
 
     def preload_thread_main(self):
         while True:
@@ -760,18 +823,22 @@ class Cache:
         """
 
         if not self.cleanout():
-            if renpy.config.debug_image_cache:
-                for i in self.preloads:
-                    renpy.display.ic_log.write(f"Overfull {i!r}")
+            with self.lock:
+                if renpy.config.debug_image_cache:
+                    for i in self.preloads:
+                        renpy.display.ic_log.write(f"Overfull {i!r}")
 
-            self.preload_dropped.update(self.preloads)
-            self.preloads.clear()
+                self.preload_dropped.update(self.preloads)
+                self.preloads.clear()
 
             return
 
-        try:
+        with self.lock:
+            if not self.preloads:
+                return
             image = self.preloads.pop(0)
 
+        try:
             if image not in self.preload_blacklist:
                 try:
                     self.preload_texture(image)
@@ -784,21 +851,33 @@ class Cache:
         """Parallel preloading - decodes multiple images concurrently."""
 
         futures = {}
-        while self.keep_preloading and (self.preloads or futures):
-            if self.preloads and len(futures) < self.decode_pool_workers * 2:
+        while self.keep_preloading:
+            batch = None
+            with self.lock:
+                has_work = bool(self.preloads)
+                slots = self.decode_pool_workers * 2 - len(futures)
+
+            if not has_work and not futures:
+                break
+
+            if has_work and slots > 0:
                 if not self.cleanout():
-                    if renpy.config.debug_image_cache:
-                        for image in self.preloads:
-                            renpy.display.ic_log.write(f"Overfull {image!r}")
-                    self.preload_dropped.update(self.preloads)
-                    self.preloads.clear()
+                    with self.lock:
+                        if renpy.config.debug_image_cache:
+                            for image in self.preloads:
+                                renpy.display.ic_log.write(f"Overfull {image!r}")
+                        self.preload_dropped.update(self.preloads)
+                        self.preloads.clear()
                 else:
-                    count = min(len(self.preloads), self.decode_pool_workers * 2 - len(futures))
-                    batch = self.preloads[:count]
-                    del self.preloads[:count]
-                    for image in batch:
-                        if image not in self.preload_blacklist:
-                            futures[pool.submit(self.preload_texture, image)] = image
+                    with self.lock:
+                        count = min(len(self.preloads), slots)
+                        batch = self.preloads[:count]
+                        del self.preloads[:count]
+
+            if batch:
+                for image in batch:
+                    if image not in self.preload_blacklist:
+                        futures[pool.submit(self.preload_texture, image)] = image
 
             if not futures:
                 continue
@@ -813,6 +892,9 @@ class Cache:
                     raise
                 except Exception:
                     self.preload_blacklist.add(image)
+
+        for future in futures:
+            future.cancel()
 
     def add_load_log(self, filename: str):
         if not renpy.config.developer:

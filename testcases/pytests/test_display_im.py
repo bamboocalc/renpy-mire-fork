@@ -288,11 +288,20 @@ def test_qoi_decodes_without_the_unsafe_format_lock():
 
 
 @pytest.mark.parametrize("filename", ["texture.qoi", "texture.png", "texture.webp"])
-@pytest.mark.parametrize("channels, opaque", [(3, True), (4, False)])
+@pytest.mark.parametrize(
+    "channels, chunk, expected_pixels, opaque",
+    [
+        (3, bytes((0xFE, 10, 20, 30)), bytes((10, 20, 30, 255)), True),
+        (4, bytes((0xFE, 10, 20, 30)), bytes((10, 20, 30, 255)), True),
+        (3, bytes((0xFF, 10, 20, 30, 0)), bytes((10, 20, 30, 0)), False),
+        (4, bytes((0xFF, 10, 20, 30, 128)), bytes((10, 20, 30, 128)), False),
+    ],
+    ids=["rgb-opaque", "rgba-opaque", "rgb-header-transparent-pixel", "rgba-translucent"],
+)
 @pytest.mark.parametrize("archived", [False, True])
-def test_qoi_header_marks_images_without_alpha_opaque(filename, channels, opaque, archived):
-    """QOI header detection preserves coverage and the read offset even in buffered archives."""
-    data = b"qoif" + struct.pack(">IIBB", 1, 1, channels, 0) + bytes((0xFE, 10, 20, 30)) + bytes(7) + b"\x01"
+def test_qoi_header_marks_images_without_alpha_opaque(filename, channels, chunk, expected_pixels, opaque, archived):
+    """QOI opacity follows decoded pixel alpha, not only the header channel count, and preserves archive offsets."""
+    data = b"qoif" + struct.pack(">IIBB", 1, 1, channels, 0) + chunk + bytes(7) + b"\x01"
     data = b"prefix" + data
     source = io.BufferedReader(renpy.pygame.iostream.IOBuffer(data)) if archived else io.BytesIO(data)
     source.seek(6)
@@ -300,7 +309,7 @@ def test_qoi_header_marks_images_without_alpha_opaque(filename, channels, opaque
     surface = renpy.display.pgrender.load_image(source, filename, copy=False)
 
     assert surface.opaque is opaque
-    assert bytes(surface.get_buffer()) == bytes((10, 20, 30, 255))
+    assert bytes(surface.get_buffer()) == expected_pixels
 
 
 def test_srgb_requires_straight_alpha():
@@ -713,3 +722,45 @@ class TestPreloadPass:
         renpy.asynctask.run_sync(cache.preload_thread_pass())
 
         assert not pauses
+
+
+def test_requeue_unloaded_textures_and_kill_resets_added(cache, draw, mocker):
+    """Unloaded cached textures are re-queued after kill_textures(), and kill() allows re-preloading."""
+    from renpy.gl2.gl2draw import GL2Draw
+    from renpy.gl2.gl2texture import Texture, TextureLoader
+
+    loader = TextureLoader(GL2Draw.__new__(GL2Draw))
+    tex = Texture((4, 4), loader)
+    tex.from_surface(renpy.display.pgrender.surface((4, 4), True), {"mipmap": False})
+    mocker.patch.object(tex, "load")
+    draw.load_texture.side_effect = lambda *args, **kwargs: tex
+
+    image = im.Null((21, 22, 23, 255))
+    cache.preload_image(image)
+    cache.get(image, predict=True, texture=True)
+    loader.dequeue_textures()
+    assert loader.ready_one_texture() is False
+
+    cache.requeue_unloaded_textures()
+    assert loader.ready_one_texture() is True
+
+    loader.dequeue_textures()
+    cache.preload_image(image)
+    assert loader.ready_one_texture() is True
+
+    cache.kill(cache.cache[image])
+    assert image not in cache.added
+
+
+def test_cache_quit_shuts_down_decode_pool_and_emscripten_ready(mocker, cache):
+    """Cache.quit() closes decode_pool even without a live preload thread; Emscripten ready falls back off-pass."""
+    mocker.patch.object(renpy.config, "preload_threads", 2)
+    pool = cache.get_decode_pool()
+    assert pool is not None
+    cache.quit()
+    assert cache.decode_pool is None
+    assert pool._shutdown
+
+    mocker.patch.object(renpy, "emscripten", True)
+    cache.in_preload_pass = False
+    assert cache.texture_ready(im.Null((31, 32, 33, 255))) is True

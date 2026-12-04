@@ -170,15 +170,17 @@ def load_image(f, filename, size=None, copy=True):
     _, _, ext = filename.rpartition(".")
     ext = ext.lower()
 
+    stream = None
     try:
-        # A renamed file can retain its old extension. SDL_image decodes even RGB QOI as RGBA.
-        # Probe the same unwrapped stream the image decoder will use.
+        # A renamed file can retain its old extension; probe the same unwrapped stream the decoder uses.
         stream = pygame.iostream.open_io(f)
-        start = stream.tell()
-        header = stream.read(14)
-        stream.seek(start)
+        is_qoi = False
+        if ext != "qoi" and stream.seekable():
+            start = stream.tell()
+            header = stream.read(4)
+            stream.seek(start)
+            is_qoi = header == b"qoif"
 
-        is_qoi = header.startswith(b"qoif")
         hint = "image.qoi" if is_qoi else filename
         if is_qoi:
             ext = "qoi"
@@ -191,6 +193,9 @@ def load_image(f, filename, size=None, copy=True):
                 surf = pygame.image.load(stream, hint, size=size)
 
     except Exception as e:
+        if stream is not None and not stream.closed:
+            stream.close()
+
         if ext not in formats:
             note = f"Ren'Py does not support {ext} files. Maybe you misspelled the extension?"
         else:
@@ -199,9 +204,6 @@ def load_image(f, filename, size=None, copy=True):
         ee = Exception(f"Could not load image {filename!r}")
         ee.add_note(note)
         raise ee from e
-
-    if is_qoi and header[12:13] == b"\x03":
-        surf.opaque = True
 
     if not copy:
         return surf

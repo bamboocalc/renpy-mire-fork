@@ -34,7 +34,7 @@ cdef extern from "pygame/write_png.h":
     int Pygame_SDL3_SavePNG_IO(SDL_IOStream *, SDL_Surface *, int) nogil
 
 cdef extern from "pygame/qoi_decode.h":
-    SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *) nogil
+    SDL_Surface *Pygame_SDL3_LoadQOI_IO(SDL_IOStream *, int *) nogil
 
 
 def init() -> None:
@@ -101,16 +101,20 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
 
     cdef Surface surf = Surface(())
     cdef SDL_IOStream *iostream = open_io(fi).take()
+    cdef int qoi_opaque = -1
 
     try:
         if sized_svg:
             with nogil:
                 img = IMG_LoadSizedSVG_IO(iostream, width, height)
 
-        elif ext == b"QOI" and IMG_isQOI(iostream):
+        elif ext == b"QOI":
             # Same pixels as SDL_image's QOI loader, decoded faster.
             with nogil:
-                img = Pygame_SDL3_LoadQOI_IO(iostream)
+                if IMG_isQOI(iostream):
+                    img = Pygame_SDL3_LoadQOI_IO(iostream, &qoi_opaque)
+                else:
+                    img = IMG_LoadTyped_IO(iostream, False, ext_c)
 
         elif ext:
             with nogil:
@@ -126,8 +130,12 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
     if img == NULL:
         raise error()
 
-    # Indexed images and color keys can be transparent without an alpha channel.
-    cdef bint opaque = not (SDL_ISPIXELFORMAT_ALPHA(img.format) or SDL_ISPIXELFORMAT_INDEXED(img.format) or SDL_SurfaceHasColorKey(img))
+    cdef bint opaque
+    if qoi_opaque >= 0:
+        opaque = bool(qoi_opaque)
+    else:
+        # Indexed images and color keys can be transparent without an alpha channel.
+        opaque = not (SDL_ISPIXELFORMAT_ALPHA(img.format) or SDL_ISPIXELFORMAT_INDEXED(img.format) or SDL_SurfaceHasColorKey(img))
 
     if img.format != SDL_PIXELFORMAT_RGBA32:
         with nogil:
