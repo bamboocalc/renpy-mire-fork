@@ -818,17 +818,40 @@ void RPS_queue(int channel, SDL_IOStream *rw, const char *ext, const char *name,
 
     c = &channels[channel];
 
-    /* The callback can end the playing stream between this check and the queue; the lock is recursive. */
-    LOCK_AUDIO();
+    MediaState *ms = load_stream(rw, ext, start, end, c->video);
 
-    /* If we're not playing, then we should play instead of queue. */
-    if (!c->playing || c->state == CHANNEL_ENDED) {
-        RPS_play(channel, rw, ext, name, synchro_start, fadein, tight, start, end, relative_volume, audio_filter);
-        UNLOCK_AUDIO();
+    if (! ms) {
+        error(SOUND_ERROR);
         return;
     }
 
-    MediaState *ms = load_stream(rw, ext, start, end, c->video);
+    LOCK_AUDIO();
+
+    /* If the playing stream ended before we acquired the lock, play immediately instead of stranding ms. */
+    if (!c->playing || c->state == CHANNEL_ENDED) {
+        free_channel_streams(c);
+        c->state = CHANNEL_IDLE;
+        c->playing = ms;
+        c->playing_name = strdup(name);
+        c->playing_fadein = fadein;
+        c->playing_tight = tight;
+        c->playing_start_ms = (int) (start * 1000);
+        c->playing_relative_volume = relative_volume;
+
+        if (audio_filter) {
+            c->playing_audio_filter = audio_filter;
+            Py_INCREF(c->playing_audio_filter);
+        } else {
+            c->playing_audio_filter = NULL;
+        }
+
+        c->playing_synchro_start = synchro_start;
+        start_stream(c, 1);
+
+        UNLOCK_AUDIO();
+        error(SUCCESS);
+        return;
+    }
 
     /* Free queued sample. */
 
@@ -847,13 +870,6 @@ void RPS_queue(int channel, SDL_IOStream *rw, const char *ext, const char *name,
 
     /* Allocate queued sample. */
     c->queued = ms;
-
-    if (! c->queued) {
-        UNLOCK_AUDIO();
-
-        error(SOUND_ERROR);
-        return;
-    }
 
     c->queued_name = strdup(name);
     c->queued_fadein = fadein;

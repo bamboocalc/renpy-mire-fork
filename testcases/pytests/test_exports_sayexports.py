@@ -22,3 +22,6 @@ def test_reshow_say_repeats_the_last_say_without_interacting(mocker):
 
     sayexports.reshow_say(interact=True)
     say.assert_called_with(None, "Hello.", "extra", interact=True, color="#f00")
+
+    sayexports.do_reshow_say(None, "Hello.", True, "extra")
+    say.assert_called_with(None, "Hello.", "extra", interact=True)

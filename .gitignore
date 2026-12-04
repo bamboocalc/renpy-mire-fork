@@ -162,7 +162,6 @@ renpy/gl2/gl2mesh.pyi
 renpy/gl2/gl2mesh2.pyi
 renpy/gl2/gl2mesh3.pyi
 renpy/gl2/gl2model.pyi
-renpy/gl2/gl2physics.pyi
 renpy/gl2/gl2polygon.pyi
 renpy/gl2/gl2shader.pyi
 renpy/gl2/gl2statecache.pyi
@@ -209,4 +208,3 @@ renpy/text/texwrap.pyi
 renpy/tfd.pyi
 renpy/uguu/gl.pyi
 renpy/uguu/uguu.pyi
-MIRE_BUG_REPORT_AND_REMEDIATION_PLAN.md

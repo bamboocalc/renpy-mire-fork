@@ -138,7 +138,7 @@ def say(who, what, *args, **kwargs):
         who(what, *args, **kwargs)
 
 
-def do_reshow_say(who, what, *args, interact=False, **kwargs):
+def do_reshow_say(who, what, interact=False, *args, **kwargs):
     if who is not None:
         who = renpy.python.py_eval(who)
 
@@ -148,6 +148,13 @@ def do_reshow_say(who, what, *args, interact=False, **kwargs):
 curried_do_reshow_say = renpy.curry.curry(do_reshow_say)
 
 
+def _reshow_say_with_args(who, what, say_args, interact=False, **kwargs):
+    do_reshow_say(who, what, interact, *say_args, **kwargs)
+
+
+_curried_reshow_say = renpy.curry.curry(_reshow_say_with_args)
+
+
 def get_reshow_say(**kwargs):
     kw = dict(renpy.store._last_say_kwargs)
 
@@ -155,8 +162,8 @@ def get_reshow_say(**kwargs):
     kw.pop("interact", None)
     kw.update(kwargs)
 
-    return curried_do_reshow_say(
-        renpy.store._last_say_who, renpy.store._last_say_what, *renpy.store._last_say_args, **kw
+    return _curried_reshow_say(
+        renpy.store._last_say_who, renpy.store._last_say_what, renpy.store._last_say_args, **kw
     )
 
 
