@@ -25,6 +25,12 @@ from renpy.gl2.gl2model cimport GL2Model
 from renpy.gl2.gl2draw cimport GL2Draw
 from renpy.pygame.surface cimport Surface
 
+ctypedef void (__stdcall *TextureStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) noexcept nogil
+ctypedef void *(__stdcall *FenceSyncFn)(GLenum, GLbitfield) noexcept nogil
+ctypedef GLenum (__stdcall *ClientWaitSyncFn)(void *, GLbitfield, GLuint64) noexcept nogil
+ctypedef void (__stdcall *WaitSyncFn)(void *, GLbitfield, GLuint64) noexcept nogil
+ctypedef void (__stdcall *DeleteSyncFn)(void *) noexcept nogil
+
 cdef class TextureLoader:
 
     # The draw object associated with this TextureLoader
@@ -33,8 +39,11 @@ cdef class TextureLoader:
     # All the texture number currently allocated by this loader.
     cdef readonly set allocated
 
-    # A list of (number, storage, size) tuples for textures that need to be freed, oldest first.
+    # A list of (number, storage, size) tuples for non-recyclable textures that need to be freed, oldest first.
     cdef readonly list free_list
+
+    # Recyclable render-target textures keyed by storage descriptor -> list of (number, size).
+    cdef dict recyclable_rtts
 
     # Increases each time the OpenGL context is replaced. A texture
     # is only freed if it was created in the current generation, so a texture
@@ -45,11 +54,18 @@ cdef class TextureLoader:
     # but not deallocated.
     cdef readonly object total_texture_size
 
+    # Bytes currently queued for OpenGL deletion or RTT reuse.
+    cdef readonly object pending_free_bytes
+
     # The program used for fast texture loading
     cdef Program ftl_program
 
     # The queue of textures that need to be loaded.
     cdef object texture_load_queue
+    cdef object upload_worker
+    cdef object upload_future
+    cdef object upload_texture
+    cdef bint upload_unavailable
 
     # The maximum size of a texture.
     cdef public GLint max_texture_width
@@ -63,13 +79,17 @@ cdef class TextureLoader:
     cdef readonly bint srgb_textures
     cdef readonly bint hdr_targets
     cdef public GLint max_samples
+    cdef set validated_fbo_formats
+    cdef TextureStorage2D surface_storage
+    cdef FenceSyncFn fence_sync
+    cdef ClientWaitSyncFn client_wait_sync
+    cdef WaitSyncFn wait_sync
+    cdef DeleteSyncFn delete_sync
 
-    # Reusable multisample framebuffer for render-to-texture MSAA targets.
+    # Reusable multisample framebuffers for render-to-texture MSAA targets.
     cdef GLuint msaa_fbo
     cdef GLuint msaa_resolve_fbo
-    cdef GLuint msaa_color_rbo
-    cdef GLuint msaa_depth_rbo
-    cdef object msaa_config
+    cdef readonly object msaa_cache
     cdef set msaa_unsupported
 
     cdef public dict upload_stats
@@ -85,7 +105,7 @@ cdef class GLTexture(GL2Model):
     cdef public unsigned int number
 
     # Describes a render target's storage if another target may reuse it once freed, or None.
-    cdef object storage
+    cdef public object storage
 
     # Has this texture been loaded yet?
     cdef public bint loaded
@@ -102,6 +122,15 @@ cdef class GLTexture(GL2Model):
 
     cdef bint uploading
     cdef int upload_y
+
+    # Staging fields written only by _SurfaceUploadWorker and committed on the main thread.
+    cdef GLuint worker_number
+    cdef object worker_allocated_size
+    cdef double worker_alloc_seconds
+    cdef double worker_mipmap_seconds
+    cdef double worker_upload_seconds
+    cdef void *worker_sync
+    cdef bint worker_failed
 
     # The texture loader associated with this texture.
     cdef TextureLoader loader

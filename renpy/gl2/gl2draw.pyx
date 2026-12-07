@@ -25,6 +25,7 @@ from __future__ import print_function
 from typing import Literal
 
 DEF ANGLE = False
+DEF GL_SAMPLE_ALPHA_TO_ONE = 0x809F
 
 from libc.stdlib cimport malloc, free
 from libc.math cimport roundf
@@ -317,6 +318,9 @@ cdef class GL2Draw:
 
         # Should mipmaps be generated when mipmap == "auto"?
         self.auto_mipmap = False
+
+        self._clear_color_key = None
+        self._clear_color_rgb = None
 
     def get_texture_size(self):
         """
@@ -830,6 +834,7 @@ cdef class GL2Draw:
         if not first:
             self.quit_fbo()
             if full_reset:
+                self.texture_loader.stop_uploads()
                 self.shader_cache.clear()
 
                 # Free the texture loader's program now, before any new program exists. If the context has been
@@ -1482,7 +1487,11 @@ cdef class GL2Draw:
         glViewport(x, y, w, h)
 
         # Clear the screen.
-        clear_r, clear_g, clear_b = renpy.color.Color(renpy.config.gl_clear_color).rgb
+        clear_color = renpy.config.gl_clear_color
+        if clear_color != self._clear_color_key or self._clear_color_rgb is None:
+            self._clear_color_key = clear_color
+            self._clear_color_rgb = renpy.color.Color(clear_color).rgb
+        clear_r, clear_g, clear_b = self._clear_color_rgb
         glClearColor(clear_r, clear_g, clear_b, 0.0 if screenshot else 1.0)
         if screenshot:
             clear_color_buffer(0, 0, <int> w, <int> h)
@@ -2389,7 +2398,15 @@ cdef class GL2DrawingContext:
             import renpy.gl2.gl2debug as gl2debug
             gl2debug.geometry(mesh, self.view_matrix * self.model_matrix, 1, 1)
 
-        cdef Program program = gl2draw.shader_cache.get(self.shaders)
+        shaders = self.shaders
+        alpha_to_coverage = (self.properties.get("gltf_alpha_to_coverage", False)
+            and self.properties.get("multisampled", False)
+            and gl2draw.info["renderer"] == "gl2"
+            and self.uniforms.get("u_material_gltf_alphamode") == 1.0
+            and ("renpy.gltf.pbr" in shaders or "renpy.gltf.unlit" in shaders))
+        if alpha_to_coverage:
+            shaders = shaders + ("renpy.gltf.alpha_to_coverage",)
+        cdef Program program = gl2draw.shader_cache.get(shaders)
 
         if renpy.config.debug_image_cache:
             model_stats["drawn"] += 1
@@ -2399,11 +2416,18 @@ cdef class GL2DrawingContext:
             glGetIntegerv(GL_VIEWPORT, previous_viewport)
             glViewport(shadow_viewport[0], shadow_viewport[1], shadow_viewport[2], shadow_viewport[3])
         self.state_cache.set_depth_test(self.has_depth and self.properties.get("depth_test", True))
+        if alpha_to_coverage:
+            glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE)
+            # After selecting the sample mask, each covered sample is fully opaque.
+            glEnable(GL_SAMPLE_ALPHA_TO_ONE)
         try:
             program.draw(self, model, mesh)
             if profiler is not None:
                 profiler.record(category, time.perf_counter() - started, draws=1, triangles=mesh.triangles)
         finally:
+            if alpha_to_coverage:
+                glDisable(GL_SAMPLE_ALPHA_TO_ONE)
+                glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE)
             if shadow_viewport is not None:
                 glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3])
 
@@ -2724,7 +2748,8 @@ root_context = GL2DrawingContext()
 model_stats = { "drawn": 0, "culled": 0, "triangles": 0 }
 
 
-def draw_render(what, int drawable_width, int drawable_height, Matrix projection, GLStateCache state_cache, invert_front_face: bool = False):
+def draw_render(what, int drawable_width, int drawable_height, Matrix projection, GLStateCache state_cache,
+                invert_front_face: bool = False, multisampled: bool = False):
     """
     Renders `what` to the current OpenGL context.
 
@@ -2749,6 +2774,9 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
     `invert_front_face`
         If True, the front face is inverted, so that if "cw" is requested, "ccw" is used,
         and vice versa. Used when rendering to a texture.
+
+    `multisampled`
+        Whether the bound framebuffer actually has multisample attachments.
     """
 
     global current_invert_front_face
@@ -2777,7 +2805,7 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
 
     ctx.shaders = ()
     ctx.uniforms = { }
-    ctx.properties = { }
+    ctx.properties = { "multisampled" : True } if multisampled else { }
 
     ctx.clip_polygon = None
     ctx.scissor = None

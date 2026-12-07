@@ -93,6 +93,15 @@ init python:
         #endif
     """
 
+    renpy.register_shader("renpy.gltf.alpha_to_coverage", glsl=300, fragment_functions="""
+        #define GLTF_ALPHA_TO_COVERAGE 1
+        float gltf_mask_coverage(float alpha, float cutoff) {
+            float width = fwidth(alpha);
+            if (width <= 0.00001) return step(cutoff, alpha);
+            return clamp((alpha - cutoff) / width + 0.5, 0.0, 1.0);
+        }
+    """)
+
     renpy.register_shader("renpy.gltf.unlit", glsl=300, variables="""
         uniform sampler2D u_tex_base_color;
         uniform vec4 u_color_base;
@@ -122,9 +131,13 @@ init python:
             base.rgb = mix(vec3(0.32), base.rgb, l__reveal.x) + vec3(0.28, 0.31, 0.35) * l__reveal.y;
             #endif
         } else if (u_material_gltf_alphamode < 1.5) {
-            if (base.a < u_material_gltf_alphacutoff) {
-                discard;
-            }
+            #ifdef GLTF_ALPHA_TO_COVERAGE
+                base.a = gltf_mask_coverage(base.a, u_material_gltf_alphacutoff);
+                if (base.a <= 0.0) discard;
+            #else
+                if (base.a < u_material_gltf_alphacutoff) discard;
+                base.a = 1.0;
+            #endif
             #ifdef GLTF_REVEAL
             if (u_gltf_texture_reveal < 1.0) {
                 if (l__reveal.x < 0.5) {
@@ -133,7 +146,6 @@ init python:
                 base.rgb += vec3(0.28, 0.31, 0.35) * l__reveal.y;
             }
             #endif
-            base.a = 1.0;
         } else {
             #ifdef GLTF_REVEAL
             base.a *= l__reveal.x;
@@ -144,7 +156,11 @@ init python:
         vec3 srgb = mix(12.92 * linear_rgb,
             1.055 * pow(linear_rgb, vec3(1.0 / 2.4)) - 0.055,
             step(vec3(0.0031308), linear_rgb));
-        fragment_color = vec4(mix(srgb, linear_rgb, u_gltf_linear) * base.a, base.a);
+        #ifdef GLTF_ALPHA_TO_COVERAGE
+            fragment_color = vec4(mix(srgb, linear_rgb, u_gltf_linear), base.a);
+        #else
+            fragment_color = vec4(mix(srgb, linear_rgb, u_gltf_linear) * base.a, base.a);
+        #endif
     """)
 
     # GGX/Smith/Schlick and split-sum IBL: https://google.github.io/filament/Filament.md.html
@@ -250,6 +266,35 @@ init python:
     """
     renpy.register_shader("renpy.gltf.colored_shadows", glsl=300, fragment_functions="#define GLTF_COLORED_SHADOWS 1\n")
     renpy.register_shader("renpy.gltf.caustics", glsl=300, fragment_functions="#define GLTF_CAUSTICS 1\n")
+    renpy.register_shader("renpy.gltf.contact_soft_shadows", glsl=300, fragment_functions="""
+        #define GLTF_PCSS 1
+        float gltf_linear_shadow_depth(float depth, vec4 data) {
+            if (data.z <= 0.0) return depth;
+            return data.z / max(data.y - depth * (data.y - data.z), 0.000001);
+        }
+    """)
+
+    # The macro precedes the PBR helper functions in sorted shader-part order.
+    renpy.register_shader("renpy.gltf.advanced_lighting", glsl=300, fragment_functions="#define GLTF_PHYSICAL_LIGHTING 1\n")
+
+    renpy.register_shader("renpy.gltf.sample_jitter", glsl=300, variables="""
+        uniform vec2 u_gltf_jitter_px;
+        uniform vec2 u_drawable_size;
+    """, vertex_900="""
+        gl_Position.xy += gl_Position.w * u_gltf_jitter_px * 2.0 / max(vec2(1.0), u_drawable_size);
+    """)
+
+    renpy.register_shader("renpy.gltf.sample_average", glsl=300, variables="""
+        uniform highp sampler2D tex0;
+        uniform highp sampler2D u_gltf_sample_history;
+        uniform float u_gltf_sample_weight;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """, vertex_200="""
+        v__uv = a_tex_coord;
+    """, fragment_200="""
+        fragment_color = mix(texture(u_gltf_sample_history, v__uv), texture(tex0, v__uv), u_gltf_sample_weight);
+    """)
 
     renpy.register_shader("renpy.gltf.pbr", glsl=300, variables="""
         uniform mat4 u_model;
@@ -309,6 +354,7 @@ init python:
         uniform mat4 u_gltf_shadow_matrices[8];
         uniform vec4 u_gltf_shadow_data[8];
         uniform vec4 u_gltf_shadow_atlas;
+        uniform float u_gltf_shadow_softness;
         uniform float u_material_receive_shadows;
         uniform float u_gltf_environment_intensity;
         uniform float u_gltf_environment_rotation;
@@ -407,6 +453,17 @@ init python:
             vec3 global = l__environment_page(direction, band, 0.0, u_gltf_environment_rotation);
             return global * max(1.0 - total, 0.0) + probes / max(total, 1.0);
         }
+        #ifdef GLTF_PHYSICAL_LIGHTING
+        float l__directional_albedo(float cosine, float roughness) {
+            vec2 fit = texture(u_tex_environment, l__environment_uv(vec2(cosine, roughness), 7.0, 0.0)).rg;
+            return clamp(fit.x + fit.y, 0.0, 1.0);
+        }
+        float l__average_albedo(float roughness) {
+            // Four Gauss-Legendre nodes in squared cosine integrate 2 * cosine * E(cosine).
+            return 0.17392742 * (l__directional_albedo(0.26349923, roughness) + l__directional_albedo(0.96465961, roughness))
+                 + 0.32607258 * (l__directional_albedo(0.57446451, roughness) + l__directional_albedo(0.81852949, roughness));
+        }
+        #endif
         vec3 l__shadow_sample(int index, float nl, int cascade, vec3 world_dx, vec3 world_dy) {
             vec4 data = u_gltf_shadow_data[index];
             if (data.x < 0.0 || u_material_receive_shadows < 0.5) return vec3(1.0);
@@ -483,9 +540,46 @@ init python:
             }
             depth -= max(data.w * bias_scale * (1.0 + 2.0 * (1.0 - nl)), 0.0000002);
             vec3 visible = vec3(0.0);
+            #if defined(GLTF_PHYSICAL_LIGHTING) || defined(GLTF_PCSS)
+                const vec2 disk[9] = vec2[9](vec2(0.0), vec2(-0.65, 0.31), vec2(0.21, 0.52),
+                    vec2(0.86, 0.18), vec2(0.49, -0.73), vec2(-0.18, -0.59), vec2(-0.85, -0.38),
+                    vec2(-0.24, 0.90), vec2(0.52, 0.78));
+                // Anchor the rotation to the shadow map instead of the moving screen.
+                vec2 cell = floor(uv * size);
+                float angle = 6.2831853 * fract(52.9829189 * fract(dot(cell, vec2(0.06711056, 0.00583715))));
+                float c = cos(angle);
+                float s = sin(angle);
+                mat2 rotate_disk = mat2(c, s, -s, c);
+                float radius = 1.65;
+            #endif
+            #ifdef GLTF_PCSS
+                float search_radius = clamp(u_gltf_shadow_softness * size / 512.0, 1.65, 32.0);
+                float blockers = 0.0;
+                float blocker_depth = 0.0;
+                for (int tap = 0; tap < 9; ++tap) {
+                    vec2 pixel = clamp(uv * size + rotate_disk * disk[tap] * search_radius, vec2(0.5), vec2(size - 0.5));
+                    float stored = texture(u_gltf_shadow, (tile_origin + pixel / size) / grid).r;
+                    float receiver = depth + dot(gradient, (floor(pixel) + 0.5) / size - uv);
+                    if (stored < receiver && stored < 1.0) {
+                        blockers += 1.0;
+                        blocker_depth += gltf_linear_shadow_depth(stored, data);
+                    }
+                }
+                if (blockers > 0.0) {
+                    blocker_depth /= blockers;
+                    float receiver = gltf_linear_shadow_depth(depth, data);
+                    float separation = (receiver - blocker_depth) / max(blocker_depth, 0.0001);
+                    radius = clamp(separation * search_radius, 1.0, search_radius);
+                }
+            #endif
             for (int y = -1; y <= 1; ++y) {
                 for (int x = -1; x <= 1; ++x) {
-                    vec2 pixel = clamp(uv * size + vec2(float(x), float(y)), vec2(0.5), vec2(size - 0.5));
+                    #if defined(GLTF_PHYSICAL_LIGHTING) || defined(GLTF_PCSS)
+                        vec2 offset = rotate_disk * disk[(y + 1) * 3 + x + 1] * radius;
+                    #else
+                        vec2 offset = vec2(float(x), float(y));
+                    #endif
+                    vec2 pixel = clamp(uv * size + offset, vec2(0.5), vec2(size - 0.5));
                     vec2 atlas_uv = (tile_origin + pixel / size) / grid;
                     float stored = texture(u_gltf_shadow, atlas_uv).r;
                     float receiver = depth + dot(gradient, (floor(pixel) + 0.5) / size - uv);
@@ -549,11 +643,16 @@ init python:
             }
             #endif
         } else if (u_material_gltf_alphamode < 1.5) {
-            if (base.a < u_material_gltf_alphacutoff) discard;
+            #ifdef GLTF_ALPHA_TO_COVERAGE
+                base.a = gltf_mask_coverage(base.a, u_material_gltf_alphacutoff);
+                if (base.a <= 0.0) discard;
+            #else
+                if (base.a < u_material_gltf_alphacutoff) discard;
+                base.a = 1.0;
+            #endif
             #ifdef GLTF_REVEAL
             if (u_gltf_texture_reveal < 1.0 && l__reveal.x < 0.5) discard;
             #endif
-            base.a = 1.0;
         } else {
             #ifdef GLTF_REVEAL
             base.a *= l__reveal.x;
@@ -744,18 +843,34 @@ init python:
                 vec3 radiance = mix(l__environment(R, floor(level)), l__environment(R, ceil(level)), fract(level));
                 vec2 brdf_uv = l__environment_uv(vec2(nv, roughness), 7.0, 0.0);
                 vec2 brdf = texture(u_tex_environment, brdf_uv).rg;
-                vec3 indirect = radiance * (f0 * brdf.x + f90 * brdf.y);
-                vec3 diffuse_environment_weight = vec3(1.0) - f0;
-                #ifdef GLTF_SPECULAR
-                    diffuse_environment_weight = vec3(1.0 - max(max(dielectric_reflectance.r, dielectric_reflectance.g), dielectric_reflectance.b));
-                #endif
-                indirect += l__environment(N, 6.0) * base.rgb * (1.0 - metallic) * (1.0 - transmission) * diffuse_environment_weight;
                 float occlusion = texture(u_tex_lightmap, l__uv(u_material_lightmap_texcoord,
                     u_material_lightmap_uv0, u_material_lightmap_uv1)).r;
                 #ifdef GLTF_REVEAL
                 if (l__reveal_opaque) occlusion = mix(1.0, occlusion, l__reveal.x);
                 #endif
-                indirect *= mix(1.0, occlusion, clamp(u_material_occlusion_strength, 0.0, 1.0));
+                occlusion = mix(1.0, occlusion, clamp(u_material_occlusion_strength, 0.0, 1.0));
+                vec3 single_scatter = f0 * brdf.x + f90 * brdf.y;
+                vec3 irradiance = l__environment(N, 6.0);
+                vec3 diffuse = base.rgb * (1.0 - metallic) * (1.0 - transmission);
+                #ifdef GLTF_PHYSICAL_LIGHTING
+                    // Kulla-Conty energy compensation, integrated against the diffuse irradiance band.
+                    float lost = 1.0 - clamp(brdf.x + brdf.y, 0.0, 1.0);
+                    float average_albedo = l__average_albedo(roughness);
+                    vec3 average_fresnel = f0 + (f90 - f0) / 21.0;
+                    vec3 multiple = lost * average_albedo * average_fresnel * average_fresnel
+                        / max(vec3(1.0) - (1.0 - average_albedo) * average_fresnel, vec3(0.0001));
+                    vec3 diffuse_weight = max(vec3(1.0) - single_scatter - multiple, vec3(0.0));
+                    float specular_ao = clamp(pow(max(nv + occlusion, 0.00001), exp2(-16.0 * roughness - 1.0))
+                                             - 1.0 + occlusion, 0.0, 1.0);
+                    vec3 indirect = (radiance * single_scatter + irradiance * multiple) * specular_ao
+                                  + irradiance * diffuse * diffuse_weight * occlusion;
+                #else
+                    vec3 diffuse_environment_weight = vec3(1.0) - f0;
+                    #ifdef GLTF_SPECULAR
+                        diffuse_environment_weight = vec3(1.0 - max(max(dielectric_reflectance.r, dielectric_reflectance.g), dielectric_reflectance.b));
+                    #endif
+                    vec3 indirect = (radiance * single_scatter + irradiance * diffuse * diffuse_environment_weight) * occlusion;
+                #endif
                 color += indirect * u_gltf_environment_intensity;
                 #ifdef GLTF_CLEARCOAT
                     vec3 cr = reflect(-V, coat_normal);
@@ -822,7 +937,11 @@ init python:
         #ifdef GLTF_REVEAL
         color += vec3(0.35, 0.40, 0.48) * l__reveal.y;
         #endif
-        fragment_color = vec4(clamp(color, vec3(0.0), vec3(65504.0)) * base.a, base.a);
+        #ifdef GLTF_ALPHA_TO_COVERAGE
+            fragment_color = vec4(clamp(color, vec3(0.0), vec3(65504.0)), base.a);
+        #else
+            fragment_color = vec4(clamp(color, vec3(0.0), vec3(65504.0)) * base.a, base.a);
+        #endif
         #else
         fragment_color = vec4(1.0, 1.0, 1.0, base.a);
         #endif
@@ -1197,11 +1316,56 @@ init python:
     """)
 
     _gltf_output_functions = """
+        // Khronos PBR Neutral shoulder and highlight desaturation.
+        vec3 gltf_tone_pbr_neutral(vec3 color) {
+            float bottom = min(color.r, min(color.g, color.b));
+            color -= bottom < 0.08 ? bottom * (1.0 - bottom / 0.16) : 0.04;
+            float peak = max(color.r, max(color.g, color.b));
+            if (peak <= 0.76) return color;
+
+            float shoulder = 1.0 - 0.0576 / (peak - 0.52);
+            float desaturation = 1.0 - 1.0 / (1.0 + 0.15 * (peak - shoulder));
+            return mix(color * (shoulder / peak), vec3(shoulder), desaturation);
+        }
+
+        // AgX Rec.2020 primaries and contrast fit from Filament's ToneMapper.cpp.
+        vec3 gltf_tone_agx(vec3 color) {
+            const mat3 to_rec2020 = mat3(
+                0.627404, 0.069097, 0.016391,
+                0.329283, 0.919540, 0.088013,
+                0.043313, 0.011362, 0.895595);
+            const mat3 to_rec709 = mat3(
+                 1.660491, -0.124550, -0.018151,
+                -0.587641,  1.132900, -0.100579,
+                -0.072850, -0.008349,  1.118730);
+            const mat3 inset = mat3(
+                0.856627, 0.137319, 0.111898,
+                0.095121, 0.761242, 0.076799,
+                0.048252, 0.101439, 0.811302);
+            const mat3 outset_inverse = mat3(
+                0.899797, 0.111421, 0.111421,
+                0.087200, 0.875576, 0.087200,
+                0.013003, 0.013003, 0.801379);
+            vec3 x = log2(max(inset * (to_rec2020 * color), vec3(1e-9)));
+            x = clamp((x + 12.47393) / 16.5, 0.0, 1.0);
+            vec3 curve = ((((((-17.86 * x + 78.01) * x - 126.7) * x + 92.06) * x
+                - 28.72) * x + 4.361) * x - 0.1718) * x + 0.002857;
+            vec3 film = pow(max(inverse(outset_inverse) * curve, vec3(0.0)), vec3(2.2));
+            return clamp(to_rec709 * film, 0.0, 1.0);
+        }
+
         vec4 gltf_scene_output(vec4 color, float exposure, float tone_mapping) {
             vec3 linear_rgb = max(color.rgb / max(color.a, 0.00001), vec3(0.0)) * exposure;
             linear_rgb = min(linear_rgb, vec3(1.0e20));
-            // Without tone mapping, display-referred input such as decoded baked sRGB is only clipped.
-            linear_rgb = tone_mapping > 0.5 ? linear_rgb / (vec3(1.0) + linear_rgb) : min(linear_rgb, vec3(1.0));
+            if (tone_mapping > 2.5) {
+                linear_rgb = gltf_tone_pbr_neutral(linear_rgb);
+            } else if (tone_mapping > 1.5) {
+                linear_rgb = gltf_tone_agx(linear_rgb);
+            } else if (tone_mapping > 0.5) {
+                linear_rgb /= vec3(1.0) + linear_rgb;
+            } else {
+                linear_rgb = min(linear_rgb, vec3(1.0));
+            }
             vec3 srgb = mix(12.92 * linear_rgb,
                 1.055 * pow(linear_rgb, vec3(1.0 / 2.4)) - 0.055,
                 step(vec3(0.0031308), linear_rgb));
@@ -1254,6 +1418,112 @@ init python:
             float distance = u_gltf_depth_perspective > 0.5 ? 1.0 / w : abs(point.z) / w;
             return distance * u_gltf_depth_scale;
         }
+    """)
+
+    # Jimenez et al., ATVI-TR-16-01: integrate cosine-weighted visibility between each pair of horizons.
+    renpy.register_shader("renpy.gltf.gtao", glsl=300, variables="""
+        uniform highp sampler2D u_gltf_scene_depth;
+        uniform vec2 u_gltf_scene_depth_res;
+        uniform mat4 u_gltf_depth_inverse;
+        uniform float u_gltf_depth_scale;
+        uniform float u_gltf_gtao_radius;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """, vertex_200="""
+        v__uv = a_tex_coord;
+    """, fragment_functions="""
+        vec3 l__position(vec2 uv, float depth) {
+            vec4 p = u_gltf_depth_inverse * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+            return p.xyz * (u_gltf_depth_scale / max(p.w, 1e-20));
+        }
+        vec3 l__neighbor(vec2 uv, float depth) {
+            float neighbor = texture(u_gltf_scene_depth, uv).r;
+            return l__position(uv, neighbor < 0.999999 ? neighbor : depth);
+        }
+        float l__arc(float h, float n) {
+            return (cos(n) - cos(2.0 * h - n) + 2.0 * h * sin(n)) * 0.25;
+        }
+        float l__visibility(vec2 uv) {
+            float depth = texture(u_gltf_scene_depth, uv).r;
+            if (depth >= 0.999999) return 1.0;
+            vec2 pixel = 1.0 / u_gltf_scene_depth_res;
+            vec3 center = l__position(uv, depth);
+            vec3 view = normalize(l__position(uv, 0.0) - l__position(uv, 0.5));
+            vec3 left = center - l__neighbor(uv - vec2(pixel.x, 0.0), depth);
+            vec3 right = l__neighbor(uv + vec2(pixel.x, 0.0), depth) - center;
+            vec3 up = center - l__neighbor(uv - vec2(0.0, pixel.y), depth);
+            vec3 down = l__neighbor(uv + vec2(0.0, pixel.y), depth) - center;
+            vec3 normal = cross(dot(left, left) < dot(right, right) ? left : right,
+                dot(up, up) < dot(down, down) ? up : down);
+            if (dot(normal, normal) < 1e-20) return 1.0;
+            normal = normalize(normal) * (dot(normal, view) < 0.0 ? -1.0 : 1.0);
+            float integral = 0.0;
+            float unobstructed = 0.0;
+            for (int slice = 0; slice < 3; ++slice) {
+                float angle = float(slice) * 1.04719755;
+                vec2 direction = vec2(cos(angle), sin(angle)) * pixel;
+                vec3 step = l__position(uv + direction, depth) - center;
+                float radius_px = clamp(u_gltf_gtao_radius / max(length(step), 1e-6), 1.0, 48.0);
+                vec3 tangent = normalize(step - dot(step, view) * view);
+                vec3 axis = cross(tangent, view);
+                vec3 projected = normal - axis * dot(normal, axis);
+                float n = atan(dot(projected, tangent), max(1e-6, dot(projected, view)));
+                float weight = length(projected);
+                for (int side = -1; side <= 1; side += 2) {
+                    float signed_n = n * float(side);
+                    float hemisphere = 1.57079633 + signed_n;
+                    float horizon = cos(hemisphere);
+                    for (int tap = 1; tap <= 4; ++tap) {
+                        float reach = max(radius_px * (float(tap) - 0.5) * 0.25, 1.0);
+                        vec2 sample_uv = uv + direction * (reach * float(side));
+                        if (any(lessThan(sample_uv, vec2(0.0))) || any(greaterThan(sample_uv, vec2(1.0)))) continue;
+                        float sample_depth = texture(u_gltf_scene_depth, sample_uv).r;
+                        if (sample_depth >= 0.999999) continue;
+                        vec3 delta = l__position(sample_uv, sample_depth) - center;
+                        float distance = length(delta);
+                        float projected_cos = (dot(delta, view) - min(distance * 0.03, 0.02)) / max(distance, 1e-6);
+                        float influence = 1.0 - smoothstep(u_gltf_gtao_radius * 0.40, u_gltf_gtao_radius, distance);
+                        horizon = max(horizon, mix(cos(hemisphere), projected_cos, influence));
+                    }
+                    integral += weight * l__arc(acos(clamp(horizon, -1.0, 1.0)), signed_n);
+                    unobstructed += weight * l__arc(hemisphere, signed_n);
+                }
+            }
+            return clamp(integral / max(unobstructed, 1e-5), 0.0, 1.0);
+        }
+    """, fragment_200="""
+        fragment_color = vec4(l__visibility(v__uv), 0.0, 0.0, 1.0);
+    """)
+
+    renpy.register_shader("renpy.gltf.gtao_apply", glsl=300, variables="""
+        uniform highp sampler2D tex0;
+        uniform sampler2D u_gltf_gtao;
+        uniform vec2 u_gltf_gtao_res;
+        uniform float u_gltf_gtao_radius;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """, vertex_200="""
+        v__uv = a_tex_coord;
+    """, fragment_200="""
+        vec4 color = texture(tex0, v__uv);
+        float depth = gltf_scene_distance(v__uv);
+        vec2 coord = v__uv * u_gltf_gtao_res - 0.5;
+        vec2 subpixel = fract(coord);
+        float visibility = 0.0, total = 0.0;
+        for (int y = 0; y <= 1; ++y) {
+            for (int x = 0; x <= 1; ++x) {
+                vec2 corner = vec2(x, y);
+                vec2 point = (clamp(floor(coord) + corner, vec2(0.0), u_gltf_gtao_res - 1.0) + 0.5) / u_gltf_gtao_res;
+                vec2 linear_weight = mix(1.0 - subpixel, subpixel, corner);
+                float delta = abs(gltf_scene_distance(point) - depth);
+                float weight = linear_weight.x * linear_weight.y
+                    * (1.0 - smoothstep(u_gltf_gtao_radius * 0.06, u_gltf_gtao_radius * 0.25, delta));
+                visibility += weight * texture(u_gltf_gtao, point).r;
+                total += weight;
+            }
+        }
+        float ambient = total > 1e-5 ? visibility / total : 1.0;
+        fragment_color = vec4(color.rgb * mix(0.6, 1.0, ambient), color.a);
     """)
 
     renpy.register_shader("renpy.gltf.dof", glsl=300, variables="""
@@ -1364,6 +1634,89 @@ init python:
             l__out = mix(l__center, l__painted, l__blend);
         }
         fragment_color = gltf_scene_output(l__out, u_gltf_exposure, u_gltf_tone_mapping);
+    """ + _gltf_guard_fragment)
+
+    _gltf_dof_layer_functions = """
+        mat2 gltf_dof_basis(vec3 linear_color, float brush) {
+            vec2 axis = vec2(1.0, 0.0);
+            float luma = dot(linear_color, vec3(0.2126, 0.7152, 0.0722));
+            vec2 tangent = vec2(-dFdy(luma), dFdx(luma));
+            float magnitude = length(tangent);
+            float stretch = 1.0 + brush * smoothstep(0.008, 0.055, magnitude) * 0.65;
+            if (stretch > 1.00001) axis = tangent / magnitude;
+            return mat2(axis * stretch, vec2(-axis.y, axis.x) / stretch);
+        }
+
+        vec2 gltf_dof_tap(float index, float radius, vec2 size, mat2 basis) {
+            float angle = index * 2.39996323;
+            return (basis * vec2(cos(angle), sin(angle))) * (sqrt(index / 16.0) * radius) / size;
+        }
+
+        vec2 gltf_dof_bounds(vec2 coord, vec2 size) {
+            return clamp(coord, 0.5 / size, vec2(1.0) - 0.5 / size);
+        }
+    """
+
+    renpy.register_shader("renpy.gltf.dof_far", glsl=300, variables="""
+        uniform highp sampler2D tex0;
+        uniform vec2 res0;
+        uniform vec3 u_gltf_dof_focus;
+        uniform float u_gltf_dof_brush;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """, vertex_200="""
+        v__uv = a_tex_coord;
+    """, fragment_functions=_gltf_dof_layer_functions, fragment_200="""
+        vec4 center = texture(tex0, v__uv);
+        mat2 basis = gltf_dof_basis(center.rgb, u_gltf_dof_brush);
+        float distance = gltf_scene_distance(v__uv);
+        float far_radius = clamp((distance - u_gltf_dof_focus.x) / u_gltf_dof_focus.y, 0.0, 1.0) * u_gltf_dof_focus.z;
+        vec4 sum = center;
+        float weight = 1.0;
+        for (int i = 1; i <= 16 && far_radius > 0.25; ++i) {
+            vec2 uv = gltf_dof_bounds(v__uv + gltf_dof_tap(float(i), far_radius, res0, basis), res0);
+            float sample_depth = gltf_scene_distance(uv);
+            if (sample_depth < max(u_gltf_dof_focus.x, distance - 0.25 * u_gltf_dof_focus.y)) continue;
+            sum += texture(tex0, uv);
+            weight += 1.0;
+        }
+        fragment_color = sum / weight;
+    """)
+
+    renpy.register_shader("renpy.gltf.dof_near", glsl=300, variables="""
+        uniform highp sampler2D tex0;
+        uniform highp sampler2D u_gltf_dof_source;
+        uniform vec2 res0;
+        uniform vec3 u_gltf_dof_focus;
+        uniform float u_gltf_dof_brush;
+        uniform float u_gltf_exposure;
+        uniform float u_gltf_tone_mapping;
+        in vec2 a_tex_coord;
+        out vec2 v__uv;
+    """ + _gltf_guard_variables, vertex_200="v__uv = a_tex_coord;\n" + _gltf_guard_vertex,
+        fragment_functions=_gltf_output_functions + _gltf_dof_layer_functions, fragment_200="""
+        vec4 center = texture(u_gltf_dof_source, v__uv);
+        mat2 basis = gltf_dof_basis(center.rgb, u_gltf_dof_brush);
+        float distance = gltf_scene_distance(v__uv);
+        float center_radius = clamp((u_gltf_dof_focus.x - distance) / u_gltf_dof_focus.y, 0.0, 1.0) * u_gltf_dof_focus.z;
+        vec4 sum = center * step(0.25, center_radius);
+        float tap_total = step(0.25, center_radius);
+        for (int i = 1; i <= 16; ++i) {
+            vec2 offset = gltf_dof_tap(float(i), u_gltf_dof_focus.z, res0, basis);
+            vec2 uv = gltf_dof_bounds(v__uv + offset, res0);
+            float sample_depth = gltf_scene_distance(uv);
+            float radius = clamp((u_gltf_dof_focus.x - sample_depth) / u_gltf_dof_focus.y, 0.0, 1.0) * u_gltf_dof_focus.z;
+            if (sample_depth > distance + 0.25 * u_gltf_dof_focus.y || radius <= 0.25) continue;
+            float tap_distance = u_gltf_dof_focus.z * sqrt(float(i) / 16.0);
+            float weight = smoothstep(-0.75, 0.75, radius - tap_distance);
+            sum += texture(u_gltf_dof_source, uv) * weight;
+            tap_total += weight;
+        }
+        float opacity = smoothstep(0.0, 0.65, tap_total / 17.0);
+        opacity = max(opacity, smoothstep(0.25, 1.5, center_radius));
+        vec4 far_color = texture(tex0, v__uv);
+        vec4 layered = mix(far_color, sum / max(tap_total, 0.0001), opacity);
+        fragment_color = gltf_scene_output(layered, u_gltf_exposure, u_gltf_tone_mapping);
     """ + _gltf_guard_fragment)
 
     renpy.register_shader("renpy.gltf.output", glsl=300, variables="""

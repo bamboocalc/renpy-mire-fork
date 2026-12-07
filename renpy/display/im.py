@@ -413,7 +413,8 @@ class Cache:
         if isinstance(texture, renpy.gl2.gl2texture.GLTexture):
             return bool(texture.loaded)
         if isinstance(texture, renpy.gl2.gl2model.GL2Model):
-            for child in (texture.tex0, texture.tex1, texture.tex2, texture.tex3):
+            for i in range(4):
+                child = texture.get_texture(i)
                 if child is not None and not cls._texture_loaded(child):
                     return False
             if texture.uniforms:
@@ -433,7 +434,8 @@ class Cache:
         if isinstance(texture, renpy.gl2.gl2texture.GLTexture):
             return texture.requeue()
         if isinstance(texture, renpy.gl2.gl2model.GL2Model):
-            for child in (texture.tex0, texture.tex1, texture.tex2, texture.tex3):
+            for i in range(4):
+                child = texture.get_texture(i)
                 if child is not None:
                     queued |= cls._requeue_unloaded(child)
             if texture.uniforms:

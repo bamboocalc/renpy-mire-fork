@@ -114,7 +114,10 @@ testsuite shaders:
             # Parts that call a function from another part, which production always adds with them.
             companions = {
                 "renpy.gltf.dof": ("renpy.gltf.scene_depth",),
+                "renpy.gltf.dof_far": ("renpy.gltf.scene_depth",),
+                "renpy.gltf.dof_near": ("renpy.gltf.scene_depth",),
                 "renpy.gltf.dof_painterly": ("renpy.gltf.scene_depth",),
+                "renpy.gltf.gtao_apply": ("renpy.gltf.scene_depth",),
             }
 
             for name in sorted(renpy.gl2.gl2shadercache.shader_part):

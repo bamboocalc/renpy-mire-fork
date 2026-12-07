@@ -39,6 +39,7 @@ import time
 import collections
 import weakref
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import renpy
 from renpy.uguu.gl cimport *
@@ -78,6 +79,11 @@ cdef GLenum TEXTURE_SWIZZLE_R = 0x8E42
 cdef GLenum TEXTURE_SWIZZLE_G = 0x8E43
 cdef GLenum TEXTURE_SWIZZLE_B = 0x8E44
 cdef GLenum TEXTURE_SWIZZLE_A = 0x8E45
+
+# Fence sync constants (GL 3.2 / GL_ARB_sync).
+cdef GLenum SYNC_GPU_COMMANDS_COMPLETE = 0x9117
+cdef GLbitfield SYNC_FLUSH_COMMANDS_BIT = 0x00000001
+cdef GLuint64 TIMEOUT_IGNORED = ~(<GLuint64>0)
 
 ################################################################################
 
@@ -120,27 +126,108 @@ class _TextureUploadQueue:
             return best
 
 
+cdef class _SurfaceUploadWorker:
+    cdef SDL_Window *window
+    cdef SDL_GLContext context
+    cdef object executor
+    cdef bint bound
+
+    def __init__(self):
+        cdef SDL_Window *current_window = SDL_GL_GetCurrentWindow()
+        cdef SDL_GLContext current_context = SDL_GL_GetCurrentContext()
+        cdef int shared = 0
+        self.bound = False
+        if current_window == NULL or current_context == NULL:
+            return
+
+        SDL_GL_GetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, &shared)
+        if not SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1):
+            return
+        try:
+            self.window = SDL_CreateWindow(b"Ren'Py texture uploads", 1, 1, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN)
+            if self.window != NULL:
+                self.context = SDL_GL_CreateContext(self.window)
+        finally:
+            SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, shared)
+            if not SDL_GL_MakeCurrent(current_window, current_context):
+                self.close()
+                raise RuntimeError("Could not restore the Ren'Py OpenGL context after creating an upload context.")
+
+        if self.context != NULL:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Ren'Py texture upload")
+        else:
+            self.close()
+
+    def submit(self, texture):
+        if self.executor is not None:
+            future = self.executor.submit(self.run, texture)
+            future.add_done_callback(self.wake)
+            return future
+
+    def wake(self, future):
+        renpy.display.im.wake_texture_upload()
+
+    def run(self, texture):
+        if not self.bound:
+            if not SDL_GL_MakeCurrent(self.window, self.context):
+                return False
+            self.bound = True
+        try:
+            texture.load(worker=True)
+            return not (<GLTexture> texture).worker_failed and (<GLTexture> texture).worker_number != 0
+        except Exception:
+            return False
+
+    def _unbind(self):
+        if self.bound and self.window != NULL:
+            SDL_GL_MakeCurrent(self.window, NULL)
+            self.bound = False
+
+    def close(self):
+        if self.executor is not None:
+            if self.bound:
+                try:
+                    self.executor.submit(self._unbind).result()
+                except Exception:
+                    pass
+            self.executor.shutdown()
+            self.executor = None
+        self.bound = False
+        if self.context != NULL:
+            SDL_GL_DestroyContext(self.context)
+            self.context = NULL
+        if self.window != NULL:
+            SDL_DestroyWindow(self.window)
+            self.window = NULL
+
+
 cdef class TextureLoader:
 
     def __init__(TextureLoader self, GL2Draw draw):
         self.allocated = set()
         self.free_list = [ ]
+        self.recyclable_rtts = {}
         self.total_texture_size = 0
+        self.pending_free_bytes = 0
         self.texture_load_queue = _TextureUploadQueue()
         self.draw = draw
         self.shadow_cache = renpy.gl2.gltf.ShadowCache(renpy.config.gltf_shadow_cache_size_mb * 1024 * 1024)
         self.environment_cache = renpy.gl2.gltf.ShadowCache(64 * 1024 * 1024)
         self.compressed_formats = set()
         self.max_samples = 0
+        self.validated_fbo_formats = set()
+        self.surface_storage = NULL
+        self.fence_sync = NULL
+        self.client_wait_sync = NULL
+        self.wait_sync = NULL
+        self.delete_sync = NULL
         self.msaa_fbo = 0
         self.msaa_resolve_fbo = 0
-        self.msaa_color_rbo = 0
-        self.msaa_depth_rbo = 0
-        self.msaa_config = None
+        self.msaa_cache = collections.OrderedDict()
         self.msaa_unsupported = set()
         self.upload_stats = { "steps": 0, "seconds": 0.0, "max_seconds": 0.0,
             "mipmap_seconds": 0.0, "mipmap_max_seconds": 0.0,
-            "allocation_seconds": 0.0, "allocation_max_seconds": 0.0 }
+            "allocation_seconds": 0.0, "allocation_max_seconds": 0.0, "background_uploads": 0 }
 
     def init(self):
         """
@@ -171,6 +258,25 @@ cdef class TextureLoader:
         # Core OpenGL ES 3.2 does not guarantee renderable RGBA16F without a color-buffer float extension.
         self.hdr_targets = ((not self.draw.gles and (major, minor) >= (3, 0)) or
             bool({"GL_EXT_color_buffer_float", "GL_EXT_color_buffer_half_float"} & extensions))
+        self.surface_storage = NULL
+        self.fence_sync = NULL
+        self.client_wait_sync = NULL
+        self.wait_sync = NULL
+        self.delete_sync = NULL
+        if not self.draw.gles and SDL_GL_GetCurrentContext() != NULL:
+            if (major, minor) >= (4, 2) or "GL_ARB_texture_storage" in extensions:
+                self.surface_storage = <TextureStorage2D> SDL_GL_GetProcAddress(b"glTexStorage2D")
+            if (major, minor) >= (3, 2) or "GL_ARB_sync" in extensions:
+                self.fence_sync = <FenceSyncFn> SDL_GL_GetProcAddress(b"glFenceSync")
+                self.client_wait_sync = <ClientWaitSyncFn> SDL_GL_GetProcAddress(b"glClientWaitSync")
+                self.wait_sync = <WaitSyncFn> SDL_GL_GetProcAddress(b"glWaitSync")
+                self.delete_sync = <DeleteSyncFn> SDL_GL_GetProcAddress(b"glDeleteSync")
+                if self.fence_sync == NULL or self.delete_sync == NULL or (
+                        self.wait_sync == NULL and self.client_wait_sync == NULL):
+                    self.fence_sync = NULL
+                    self.client_wait_sync = NULL
+                    self.wait_sync = NULL
+                    self.delete_sync = NULL
         bptc = { "GL_ARB_texture_compression_bptc", "GL_EXT_texture_compression_bptc" } & extensions
 
         if bptc and not renpy.uguu.gl.check_missing_functions(("glCompressedTexImage2D",)):
@@ -197,17 +303,25 @@ cdef class TextureLoader:
         context.
         """
 
+        self.stop_uploads()
+
         self.generation += 1
 
         self.allocated = set()
         self.free_list = [ ]
+        self.recyclable_rtts = {}
         self.total_texture_size = 0
+        self.pending_free_bytes = 0
+        self.validated_fbo_formats = set()
+        self.surface_storage = NULL
+        self.fence_sync = NULL
+        self.client_wait_sync = NULL
+        self.wait_sync = NULL
+        self.delete_sync = NULL
 
         self.msaa_fbo = 0
         self.msaa_resolve_fbo = 0
-        self.msaa_color_rbo = 0
-        self.msaa_depth_rbo = 0
-        self.msaa_config = None
+        self.msaa_cache = collections.OrderedDict()
         self.msaa_unsupported = set()
 
         self.shadow_cache.clear()
@@ -221,19 +335,19 @@ cdef class TextureLoader:
         if SDL_GL_GetCurrentContext() == NULL:
             return
 
-        if self.msaa_fbo:
-            glDeleteFramebuffers(1, &self.msaa_fbo)
-            self.msaa_fbo = 0
+        cdef GLuint fbo, color_rbo, depth_rbo
+        for fbo, color_rbo, depth_rbo in self.msaa_cache.values():
+            if fbo:
+                glDeleteFramebuffers(1, &fbo)
+            if color_rbo:
+                glDeleteRenderbuffers(1, &color_rbo)
+            if depth_rbo:
+                glDeleteRenderbuffers(1, &depth_rbo)
+        self.msaa_cache.clear()
+        self.msaa_fbo = 0
         if self.msaa_resolve_fbo:
             glDeleteFramebuffers(1, &self.msaa_resolve_fbo)
             self.msaa_resolve_fbo = 0
-        if self.msaa_color_rbo:
-            glDeleteRenderbuffers(1, &self.msaa_color_rbo)
-            self.msaa_color_rbo = 0
-        if self.msaa_depth_rbo:
-            glDeleteRenderbuffers(1, &self.msaa_depth_rbo)
-            self.msaa_depth_rbo = 0
-        self.msaa_config = None
 
     cdef bint bind_msaa_fbo(TextureLoader self, int samples, GLenum color_format, int tw, int th, bint need_depth):
         """Binds a reusable multisample framebuffer matching the target size and format, or returns False."""
@@ -248,41 +362,61 @@ cdef class TextureLoader:
             return False
 
         config = (samples, color_format, tw, th, need_depth)
-        if self.msaa_config != config:
-            if not self.msaa_fbo:
-                glGenFramebuffers(1, &self.msaa_fbo)
-            if not self.msaa_color_rbo:
-                glGenRenderbuffers(1, &self.msaa_color_rbo)
+        entry = self.msaa_cache.get(config)
+        cdef GLuint fbo = 0
+        cdef GLuint color_rbo = 0
+        cdef GLuint depth_rbo = 0
+        cdef GLuint old_fbo, old_color, old_depth
 
-            self.draw.change_fbo(self.msaa_fbo)
-            glBindRenderbuffer(GL_RENDERBUFFER, self.msaa_color_rbo)
-            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, tw, th)
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, self.msaa_color_rbo)
+        if entry is not None:
+            self.msaa_cache.move_to_end(config)
+            fbo, color_rbo, depth_rbo = entry
+            self.msaa_fbo = fbo
+            self.draw.change_fbo(fbo)
+            return True
 
-            if need_depth:
-                if not self.msaa_depth_rbo:
-                    glGenRenderbuffers(1, &self.msaa_depth_rbo)
-                glBindRenderbuffer(GL_RENDERBUFFER, self.msaa_depth_rbo)
-                glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, tw, th)
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.msaa_depth_rbo)
-            else:
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0)
+        glGenFramebuffers(1, &fbo)
+        glGenRenderbuffers(1, &color_rbo)
 
-            glBindRenderbuffer(GL_RENDERBUFFER, 0)
+        self.draw.change_fbo(fbo)
+        glBindRenderbuffer(GL_RENDERBUFFER, color_rbo)
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, tw, th)
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_rbo)
 
-            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-                renpy.display.log.write(
-                    "gl_msaa: %dx MSAA framebuffer incomplete for %dx%d target; falling back to single-sample.",
-                    samples, tw, th)
-                self.msaa_unsupported.add(unsupported_key)
-                self.draw.change_fbo(self.draw.fbo)
-                self.free_msaa()
-                return False
+        if need_depth:
+            glGenRenderbuffers(1, &depth_rbo)
+            glBindRenderbuffer(GL_RENDERBUFFER, depth_rbo)
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, tw, th)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rbo)
 
-            self.msaa_config = config
-        else:
-            self.draw.change_fbo(self.msaa_fbo)
+        glBindRenderbuffer(GL_RENDERBUFFER, 0)
 
+        if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+            renpy.display.log.write(
+                "gl_msaa: %dx MSAA framebuffer incomplete for %dx%d target; falling back to single-sample.",
+                samples, tw, th)
+            self.msaa_unsupported.add(unsupported_key)
+            self.draw.change_fbo(self.draw.fbo)
+            if depth_rbo:
+                glDeleteRenderbuffers(1, &depth_rbo)
+            if color_rbo:
+                glDeleteRenderbuffers(1, &color_rbo)
+            if fbo:
+                glDeleteFramebuffers(1, &fbo)
+            self.msaa_fbo = 0
+            return False
+
+        while len(self.msaa_cache) >= 4:
+            _old_key, (old_fbo, old_color, old_depth) = self.msaa_cache.popitem(last=False)
+            if old_fbo:
+                glDeleteFramebuffers(1, &old_fbo)
+            if old_color:
+                glDeleteRenderbuffers(1, &old_color)
+            if old_depth:
+                glDeleteRenderbuffers(1, &old_depth)
+
+        self.msaa_cache[config] = (fbo, color_rbo, depth_rbo)
+        self.msaa_fbo = fbo
         return True
 
     def dequeue_textures(self):
@@ -291,13 +425,22 @@ cdef class TextureLoader:
         waiting to be loaded is loaded when it's drawn instead.
         """
 
+        self.finish_upload()
         self.texture_load_queue = _TextureUploadQueue()
+
+    def stop_uploads(self):
+        self.finish_upload()
+        if self.upload_worker is not None:
+            self.upload_worker.close()
+            self.upload_worker = None
+        self.upload_unavailable = False
 
     def quit(self):
         """
         Gets rid of this TextureLoader.
         """
 
+        self.stop_uploads()
         self.shadow_cache.clear()
         self.environment_cache.clear()
         self.free_msaa()
@@ -308,6 +451,9 @@ cdef class TextureLoader:
             glDeleteTextures(1, texnums)
 
         self.allocated = set()
+        self.free_list = []
+        self.recyclable_rtts = {}
+        self.pending_free_bytes = 0
 
     def get_texture_size(self):
         """
@@ -319,8 +465,13 @@ cdef class TextureLoader:
     def get_diagnostics(self):
         """Snapshots live GPU allocations and pending uploads without retaining their textures."""
 
+        pending_free_textures = len(self.free_list)
+        for bucket in self.recyclable_rtts.values():
+            pending_free_textures += len(bucket)
         return dict(self.upload_stats, allocated_bytes=self.total_texture_size,
-            allocated_textures=len(self.allocated), pending_textures=len(self.texture_load_queue))
+            allocated_textures=len(self.allocated), pending_textures=len(self.texture_load_queue)
+            + (self.upload_future is not None), pending_free_bytes=self.pending_free_bytes,
+            pending_free_textures=pending_free_textures)
 
     def load_one_surface(self, surf, bl, bt, br, bb, properties):
         """
@@ -437,11 +588,16 @@ cdef class TextureLoader:
         and gives it up to the caller. Returns 0 if there isn't one.
         """
 
-        for i, (number, freed, _size) in enumerate(self.free_list):
-            if freed == storage:
-                del self.free_list[i]
-                self.allocated.discard(number)
-                return number
+        if storage is None:
+            return 0
+        bucket = self.recyclable_rtts.get(storage)
+        if bucket:
+            number, texture_size = bucket.pop()
+            if not bucket:
+                del self.recyclable_rtts[storage]
+            self.pending_free_bytes = max(0, self.pending_free_bytes - texture_size)
+            self.allocated.discard(number)
+            return number
 
         return 0
 
@@ -470,8 +626,11 @@ cdef class TextureLoader:
 
         cdef GLuint texnums[1]
 
-        if self.free_list and SDL_GL_GetCurrentContext() == NULL:
+        if (self.free_list or self.recyclable_rtts) and SDL_GL_GetCurrentContext() == NULL:
             return
+
+        if limit > 0 and self.pending_free_bytes > max(limit * 4, 256 * 1024 * 1024):
+            limit = max(limit, self.pending_free_bytes - 128 * 1024 * 1024)
 
         freed = 0
         count = 0
@@ -487,10 +646,35 @@ cdef class TextureLoader:
                 print("Leaking texture:", texture_number)
 
             self.allocated.discard(texture_number)
+            self.pending_free_bytes = max(0, self.pending_free_bytes - texture_size)
             freed += texture_size
             count += 1
 
         del self.free_list[:count]
+
+        if (limit == 0 or freed < limit) and self.recyclable_rtts:
+            for storage, bucket in list(self.recyclable_rtts.items()):
+                rcount = 0
+                for texture_number, texture_size in bucket:
+                    if limit > 0 and freed >= limit:
+                        break
+                    texnums[0] = texture_number
+                    glDeleteTextures(1, texnums)
+                    if texture_number not in self.allocated and texture_number:
+                        print("Leaking texture:", texture_number)
+                    self.allocated.discard(texture_number)
+                    self.pending_free_bytes = max(0, self.pending_free_bytes - texture_size)
+                    freed += texture_size
+                    rcount += 1
+                if rcount >= len(bucket):
+                    del self.recyclable_rtts[storage]
+                elif rcount:
+                    del bucket[:rcount]
+                if limit > 0 and freed >= limit:
+                    break
+
+        if not self.free_list and not self.recyclable_rtts:
+            self.pending_free_bytes = 0
 
 
     def ready_one_texture(self):
@@ -498,14 +682,103 @@ cdef class TextureLoader:
         Called by GL2Draw to implement ready_one_texture.
         """
 
-        tex = self.texture_load_queue.pop_next()
+        if self.upload_future is not None:
+            if not self.upload_future.done():
+                return False
+            self.finish_upload(wait=False)
+
+        cdef GLTexture tex = self.texture_load_queue.pop_next()
         if tex is None:
+            if self.free_list or self.recyclable_rtts:
+                self.cleanup(renpy.config.texture_free_chunk_size)
+            return False
+
+        cdef Py_ssize_t pixels = <Py_ssize_t> tex.width * <Py_ssize_t> tex.height
+        cdef Py_ssize_t chunk_size = max(0, renpy.config.texture_upload_chunk_size)
+        cdef Py_ssize_t worker_threshold = 8 * 1024 * 1024 if chunk_size else 256 * 1024
+
+        if (not self.upload_unavailable and not self.draw.gles and (renpy.windows or renpy.linux)
+            and tex.surface is not None and not tex.uploading and pixels >= worker_threshold
+            and (tex.properties.get("premultiplied", False) or tex.surface.opaque
+                 or not tex.properties.get("srgb", False))):
+            if self.upload_worker is None:
+                self.upload_worker = _SurfaceUploadWorker()
+            self.upload_future = self.upload_worker.submit(tex)
+            if self.upload_future is not None:
+                self.upload_texture = tex
+                return True
+            self.upload_unavailable = True
+
+        if (not getattr(renpy.game.interface, "tasks_expensive", True) and not chunk_size
+                and not tex.uploading and tex.compressed is None and pixels >= 256 * 1024):
+            self.texture_load_queue.add(tex)
             return False
 
         tex.load(partial=True)
         if not tex.loaded:
             self.texture_load_queue.add(tex)
         return True
+
+    def finish_upload(self, bint wait=True):
+        if self.upload_future is None:
+            return
+        if not wait and not self.upload_future.done():
+            return
+        cdef GLTexture texture = <GLTexture> self.upload_texture
+        future = self.upload_future
+        self.upload_future = self.upload_texture = None
+        try:
+            ok = bool(future.result())
+        except Exception:
+            ok = False
+
+        cdef void *sync = texture.worker_sync
+        texture.worker_sync = NULL
+        cdef GLuint worker_number = texture.worker_number
+        texture.worker_number = 0
+        cdef bint has_ctx = SDL_GL_GetCurrentContext() != NULL
+        cdef GLuint texnums[1]
+
+        if sync != NULL and has_ctx:
+            if ok and self.wait_sync != NULL:
+                self.wait_sync(sync, 0, TIMEOUT_IGNORED)
+            elif self.client_wait_sync != NULL:
+                self.client_wait_sync(sync, SYNC_FLUSH_COMMANDS_BIT, 1000000000)
+            self.delete_sync(sync)
+
+        if ok and worker_number != 0 and not texture.loaded:
+            texture.set_number(worker_number)
+            if texture.worker_allocated_size is not None:
+                self.total_texture_size += texture.worker_allocated_size
+                texture.properties["allocated_size"] = texture.worker_allocated_size
+            texture.loaded = True
+            texture.surface = None
+            self.texture_load_queue.discard(texture)
+            stats = self.upload_stats
+            stats["background_uploads"] += 1
+            if texture.worker_alloc_seconds:
+                stats["allocation_seconds"] += texture.worker_alloc_seconds
+                stats["allocation_max_seconds"] = max(stats["allocation_max_seconds"], texture.worker_alloc_seconds)
+            if texture.worker_mipmap_seconds:
+                stats["mipmap_seconds"] += texture.worker_mipmap_seconds
+                stats["mipmap_max_seconds"] = max(stats["mipmap_max_seconds"], texture.worker_mipmap_seconds)
+            if texture.worker_upload_seconds:
+                stats["steps"] += 1
+                stats["seconds"] += texture.worker_upload_seconds
+                stats["max_seconds"] = max(stats["max_seconds"], texture.worker_upload_seconds)
+        else:
+            if worker_number != 0 and has_ctx:
+                texnums[0] = worker_number
+                glDeleteTextures(1, texnums)
+            self.upload_unavailable = True
+            if not texture.loaded:
+                self.texture_load_queue.add(texture)
+
+        texture.worker_allocated_size = None
+        texture.worker_alloc_seconds = 0.0
+        texture.worker_mipmap_seconds = 0.0
+        texture.worker_upload_seconds = 0.0
+        texture.worker_failed = False
 
 cdef class GLTexture(GL2Model):
     """
@@ -867,14 +1140,19 @@ cdef class GLTexture(GL2Model):
             GL_SRGB8_ALPHA8 if properties.get("srgb", False) else RGBA8)
         cdef GLbitfield blit_mask
 
+        cdef object hdr_key = ("hdr", tw, th)
+        cdef object color_key = ("color", kind, tw, th)
+
         depth_texture = None
         complete = False
         try:
             if self.properties["hdr"]:
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, premultiplied, 0)
                 attached_color = True
-                if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-                    raise RuntimeError("GLTFScene could not create a half-float HDR framebuffer.")
+                if hdr_key not in loader.validated_fbo_formats:
+                    if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                        raise RuntimeError("GLTFScene could not create a half-float HDR framebuffer.")
+                    loader.validated_fbo_formats.add(hdr_key)
             if properties.get("depth_texture", False):
                 depth_texture = self.attach_depth_texture(tw, th)
                 if depth_texture is None and properties.get("gltf_depth_required", False):
@@ -884,9 +1162,12 @@ cdef class GLTexture(GL2Model):
                 if not attached_color:
                     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, premultiplied, 0)
                     attached_color = True
-                    if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
-                        attached_color = False
+                    if color_key not in loader.validated_fbo_formats:
+                        if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
+                            attached_color = False
+                        else:
+                            loader.validated_fbo_formats.add(color_key)
                 if attached_color:
                     use_msaa = loader.bind_msaa_fbo(
                         msaa_samples, msaa_format, tw, th,
@@ -902,7 +1183,8 @@ cdef class GLTexture(GL2Model):
             if depth_texture is not None or use_msaa:
                 glClear(GL_DEPTH_BUFFER_BIT)
             glEnable(GL_BLEND)
-            renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
+            renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True,
+                                          multisampled=use_msaa)
 
             if use_msaa:
                 glDisable(GL_SCISSOR_TEST)
@@ -1019,10 +1301,13 @@ cdef class GLTexture(GL2Model):
 
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, number, 0)
 
-        if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-            self.detach_depth_texture()
-            renpy.display.log.write("gl_depth_texture: The framebuffer can't use a %dx%d depth texture.", tw, th)
-            return None
+        depth_key = ("depth", "hdr" if self.properties.get("hdr", False) else "color", tw, th)
+        if depth_key not in self.loader.validated_fbo_formats:
+            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                self.detach_depth_texture()
+                renpy.display.log.write("gl_depth_texture: The framebuffer can't use a %dx%d depth texture.", tw, th)
+                return None
+            self.loader.validated_fbo_formats.add(depth_key)
 
         (<GLTexture> rv).storage = storage
         return rv
@@ -1111,9 +1396,14 @@ cdef class GLTexture(GL2Model):
         program.draw_ftl(sc, tex, mesh)
 
         # Create premultiplied.
-        self.allocate_texture(premultiplied, self.width, self.height, self.properties)
+        cdef bint immutable = (self.loader.surface_storage != NULL and self.has_mipmaps()
+            and self.width > 0 and self.height > 0)
+        self.allocate_texture(premultiplied, self.width, self.height, self.properties, immutable=immutable)
 
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, self.width, self.height, 0)
+        if immutable:
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, self.width, self.height)
+        else:
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, self.width, self.height, 0)
 
         self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
 
@@ -1126,7 +1416,7 @@ cdef class GLTexture(GL2Model):
         self.loaded = True
         self.surface = None
 
-    def load_gltexture_premultiplied(GLTexture self, partial=False):
+    def load_gltexture_premultiplied(GLTexture self, partial=False, worker=False, premultiply_cpu=False):
         """
         Loads this texture. When it's loaded, number and generation are set,
         and the texture is ready to use.
@@ -1139,7 +1429,14 @@ cdef class GLTexture(GL2Model):
         cdef int rows
         cdef Py_ssize_t chunk_size = max(0, renpy.config.texture_upload_chunk_size)
         cdef unsigned char *pixels
+        cdef unsigned char *premul_buf = NULL
+        cdef const void *upload_pixels
+        cdef int unpack_row_length
+        cdef Py_ssize_t copy_bytes
+        cdef cbool premul_ok = True
+        cdef void *sync = NULL
         cdef GLint internal_format = GL_SRGB8_ALPHA8 if self.properties.get("srgb", False) else GL_RGBA
+        cdef bint immutable
 
         if self.loaded:
             return
@@ -1147,12 +1444,85 @@ cdef class GLTexture(GL2Model):
         draw = self.loader.draw
 
         s = self.surface.sdl_surface
+        immutable = (self.loader.surface_storage != NULL and self.has_mipmaps()
+            and self.width > 0 and self.height > 0)
+
+        if worker:
+            self.worker_number = 0
+            self.worker_allocated_size = None
+            self.worker_alloc_seconds = 0.0
+            self.worker_mipmap_seconds = 0.0
+            self.worker_sync = NULL
+            self.worker_failed = False
+            upload_pixels = s.pixels
+            unpack_row_length = s.pitch // 4
+            copy_bytes = ((s.h - 1) * s.pitch + self.width * 4) if s.h > 0 else 0
+
+            try:
+                if premultiply_cpu and s.h > 0 and self.width > 0 and self.height > 0:
+                    premul_buf = <unsigned char *> malloc(<size_t> self.height * <size_t> self.width * 4)
+                    if premul_buf == NULL:
+                        self.worker_failed = True
+                        return
+                    with nogil:
+                        premul_ok = SDL_PremultiplyAlpha(
+                            self.width, self.height, s.format, s.pixels, s.pitch,
+                            s.format, premul_buf, self.width * 4, False)
+                    if not premul_ok:
+                        self.worker_failed = True
+                        return
+                    upload_pixels = premul_buf
+                    unpack_row_length = self.width
+                    copy_bytes = <Py_ssize_t> self.height * <Py_ssize_t> self.width * 4
+
+                glGenTextures(1, &premultiplied)
+                glActiveTexture(GL_TEXTURE0)
+                self.allocate_texture(premultiplied, self.width, self.height, self.properties,
+                    immutable=immutable, worker=True)
+                glBindTexture(GL_TEXTURE_2D, premultiplied)
+
+                if not renpy.emscripten and not draw.angle and (renpy.mobile or renpy.config.texture_upload_use_pbo):
+                    with nogil:
+                        glGenBuffers(1, &pixel_buffer)
+                        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+                        glBufferData(GL_PIXEL_UNPACK_BUFFER, copy_bytes, upload_pixels, GL_STREAM_DRAW)
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_length)
+                        if immutable:
+                            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
+                        else:
+                            glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
+                                GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
+                        glDeleteBuffers(1, &pixel_buffer)
+                else:
+                    with nogil:
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_length)
+                        if immutable:
+                            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE, upload_pixels)
+                        else:
+                            glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
+                                GL_RGBA, GL_UNSIGNED_BYTE, upload_pixels)
+
+                self.mipmap_texture(premultiplied, self.width, self.height, self.properties, worker=True)
+                if self.loader.fence_sync != NULL:
+                    with nogil:
+                        sync = self.loader.fence_sync(SYNC_GPU_COMMANDS_COMPLETE, 0)
+                        glFlush()
+                if sync == NULL:
+                    # Wait for GPU upload and mipmaps when GL fence sync is unavailable.
+                    with nogil:
+                        glFinish()
+                self.worker_sync = sync
+                self.worker_number = premultiplied
+            finally:
+                if premul_buf != NULL:
+                    free(premul_buf)
+            return
 
         if chunk_size or self.uploading:
             if not self.uploading:
                 glGenTextures(1, &premultiplied)
                 glActiveTexture(GL_TEXTURE0)
-                self.allocate_texture(premultiplied, self.width, self.height, self.properties)
+                self.allocate_texture(premultiplied, self.width, self.height, self.properties, immutable=immutable)
                 self.number = premultiplied
                 self.loader.allocated.add(self.number)
                 self.uploading = True
@@ -1169,13 +1539,15 @@ cdef class GLTexture(GL2Model):
 
                 # Keep the Android alignment workaround and the ANGLE/web fallback.
                 if not renpy.emscripten and not draw.angle and (renpy.mobile or renpy.config.texture_upload_use_pbo):
-                    glGenBuffers(1, &pixel_buffer)
-                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-                    glBufferData(GL_PIXEL_UNPACK_BUFFER, (rows - 1) * s.pitch + self.width * 4, pixels, GL_STREAM_DRAW)
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, self.upload_y, self.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
-                    glDeleteBuffers(1, &pixel_buffer)
+                    with nogil:
+                        glGenBuffers(1, &pixel_buffer)
+                        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+                        glBufferData(GL_PIXEL_UNPACK_BUFFER, (rows - 1) * s.pitch + self.width * 4, pixels, GL_STREAM_DRAW)
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, self.upload_y, self.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
+                        glDeleteBuffers(1, &pixel_buffer)
                 else:
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, self.upload_y, self.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
+                    with nogil:
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, self.upload_y, self.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
 
                 self.upload_y += rows
                 if partial:
@@ -1193,7 +1565,7 @@ cdef class GLTexture(GL2Model):
         # Load the pixel data into tex, and set it up for drawing.
         glActiveTexture(GL_TEXTURE0)
 
-        self.allocate_texture(premultiplied, self.width, self.height, self.properties)
+        self.allocate_texture(premultiplied, self.width, self.height, self.properties, immutable=immutable)
         glBindTexture(GL_TEXTURE_2D, premultiplied)
 
         # Use a pixel buffer to create a texture.
@@ -1206,20 +1578,26 @@ cdef class GLTexture(GL2Model):
         # angle is in use.
 
         if not renpy.emscripten and not draw.angle and (renpy.mobile or renpy.config.texture_upload_use_pbo):
-
-            glGenBuffers(1, &pixel_buffer)
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, ((s.h - 1) * s.pitch + self.width * 4) if s.h > 0 else 0, s.pixels, GL_STREAM_DRAW)
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
-                GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
-            glDeleteBuffers(1, &pixel_buffer)
+            with nogil:
+                glGenBuffers(1, &pixel_buffer)
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+                glBufferData(GL_PIXEL_UNPACK_BUFFER, ((s.h - 1) * s.pitch + self.width * 4) if s.h > 0 else 0, s.pixels, GL_STREAM_DRAW)
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
+                if immutable:
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
+                else:
+                    glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
+                        GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
+                glDeleteBuffers(1, &pixel_buffer)
 
         else:
-
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
-                GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
+            with nogil:
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
+                if immutable:
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
+                else:
+                    glTexImage2D(GL_TEXTURE_2D, 0, internal_format, self.width, self.height, 0,
+                        GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
 
         self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
 
@@ -1229,7 +1607,8 @@ cdef class GLTexture(GL2Model):
         self.loaded = True
         self.surface = None
 
-    def allocate_texture(GLTexture self, GLuint tex, int tw, int th, properties={}, bint allocate=True):
+    def allocate_texture(GLTexture self, GLuint tex, int tw, int th, properties={}, bint allocate=True,
+                         bint immutable=False, bint worker=False):
         """
         Allocates the VRAM required to store `tex`, which is a `tw` x `th`
         texture, including all mipmap levels. If `allocate` is false, `tex`
@@ -1246,12 +1625,15 @@ cdef class GLTexture(GL2Model):
         texture_size = tw * th * (8 if properties.get("hdr", False) else 4)
         if self.has_mipmaps():
             texture_size = int(texture_size * 1.34)
-        self.loader.total_texture_size += texture_size
-        self.properties["allocated_size"] = texture_size
+        if worker:
+            self.worker_allocated_size = texture_size
+        else:
+            self.loader.total_texture_size += texture_size
+            self.properties["allocated_size"] = texture_size
 
         glBindTexture(GL_TEXTURE_2D, tex)
 
-        max_level = renpy.config.max_mipmap_level
+        cdef GLint max_level = renpy.config.max_mipmap_level
 
         if not self.has_mipmaps():
             max_level = 0
@@ -1282,34 +1664,47 @@ cdef class GLTexture(GL2Model):
         if not allocate:
             return
 
-        cdef GLuint level = 0
+        cdef GLint level = 0
+        cdef GLint levels
         cdef GLint internal_format = GL_SRGB8_ALPHA8 if properties.get("srgb", False) else GL_RGBA
+        cdef GLint sized_format = GL_SRGB8_ALPHA8 if properties.get("srgb", False) else RGBA8
         cdef GLenum data_type = GL_UNSIGNED_BYTE
         if properties.get("hdr", False):
             internal_format = GL_RGBA16F
+            sized_format = GL_RGBA16F
             data_type = GL_HALF_FLOAT
 
-        while True:
+        if immutable and self.loader.surface_storage != NULL and tw > 0 and th > 0:
+            # Defining mip levels one at a time can reallocate driver storage on each call.
+            levels = min(max_level + 1, max(tw, th).bit_length())
+            with nogil:
+                self.loader.surface_storage(GL_TEXTURE_2D, levels, sized_format, tw, th)
+        else:
+            with nogil:
+                while True:
 
-            glTexImage2D(GL_TEXTURE_2D, level, internal_format, tw, th, 0, GL_RGBA, data_type, NULL)
+                    glTexImage2D(GL_TEXTURE_2D, level, internal_format, tw, th, 0, GL_RGBA, data_type, NULL)
 
-            if tw == 1 and th == 1:
-                break
+                    if tw == 1 and th == 1:
+                        break
 
-            tw = max(tw >> 1, 1)
-            th = max(th >> 1, 1)
-            level += 1
+                    tw = max(tw >> 1, 1)
+                    th = max(th >> 1, 1)
+                    level += 1
 
-            if level > max_level:
-                break
+                    if level > max_level:
+                        break
 
         if started:
             elapsed = time.perf_counter() - started
-            self.loader.upload_stats["allocation_seconds"] += elapsed
-            self.loader.upload_stats["allocation_max_seconds"] = max(
-                self.loader.upload_stats["allocation_max_seconds"], elapsed)
+            if worker:
+                self.worker_alloc_seconds = elapsed
+            else:
+                self.loader.upload_stats["allocation_seconds"] += elapsed
+                self.loader.upload_stats["allocation_max_seconds"] = max(
+                    self.loader.upload_stats["allocation_max_seconds"], elapsed)
 
-    def mipmap_texture(GLTexture self, GLuint tex, int tw, int th, properties={}):
+    def mipmap_texture(GLTexture self, GLuint tex, int tw, int th, properties={}, bint worker=False):
         """
         Generate the mipmaps for a texture.
         """
@@ -1332,11 +1727,15 @@ cdef class GLTexture(GL2Model):
             glHint(GL_GENERATE_MIPMAP_HINT, GL_NICEST)
 
         started = time.perf_counter() if renpy.config.debug_image_cache else 0.0
-        glGenerateMipmap(GL_TEXTURE_2D)
+        with nogil:
+            glGenerateMipmap(GL_TEXTURE_2D)
         if started:
             elapsed = time.perf_counter() - started
-            self.loader.upload_stats["mipmap_seconds"] += elapsed
-            self.loader.upload_stats["mipmap_max_seconds"] = max(self.loader.upload_stats["mipmap_max_seconds"], elapsed)
+            if worker:
+                self.worker_mipmap_seconds = elapsed
+            else:
+                self.loader.upload_stats["mipmap_seconds"] += elapsed
+                self.loader.upload_stats["mipmap_max_seconds"] = max(self.loader.upload_stats["mipmap_max_seconds"], elapsed)
 
     def add_mipmap(self):
         """
@@ -1395,18 +1794,25 @@ cdef class GLTexture(GL2Model):
                 else:
                     texture_size = int(self.width * self.height * 4)
 
-                self.loader.free_list.append((self.number, self.storage, texture_size))
+                if self.storage is not None:
+                    self.loader.recyclable_rtts.setdefault(self.storage, []).append((self.number, texture_size))
+                else:
+                    self.loader.free_list.append((self.number, None, texture_size))
                 self.loader.total_texture_size -= texture_size
+                self.loader.pending_free_bytes += texture_size
         except (TypeError, AttributeError):
             pass # Let's not error on shutdown.
 
-    def load(self, partial=False):
+    def load(self, partial=False, worker=False):
 
         # Render targets are loaded, and have no surface.
+        if not worker and self.loader.upload_texture is self:
+            self.loader.finish_upload()
+
         if self.loaded:
             return
 
-        if self.generation != self.loader.generation:
+        if not worker and self.generation != self.loader.generation:
             # A texture made before a context reset restarts any partial upload under a current number.
             self.generation = self.loader.generation
             self.uploading = False
@@ -1419,18 +1825,24 @@ cdef class GLTexture(GL2Model):
             if self.compressed is not None:
                 self.load_gltexture_compressed()
             elif self.properties.get("premultiplied", False) or (self.surface is not None and self.surface.opaque):
-                self.load_gltexture_premultiplied(partial)
+                self.load_gltexture_premultiplied(partial, worker)
+            elif worker and self.surface is not None and not self.properties.get("srgb", False):
+                self.load_gltexture_premultiplied(partial, worker=True, premultiply_cpu=True)
             else:
                 self.load_gltexture()
         finally:
-            if self.loaded:
-                self.loader.texture_load_queue.discard(self)
-            if started:
-                elapsed = time.perf_counter() - started
-                stats = self.loader.upload_stats
-                stats["steps"] += 1
-                stats["seconds"] += elapsed
-                stats["max_seconds"] = max(stats["max_seconds"], elapsed)
+            if worker:
+                if started:
+                    self.worker_upload_seconds = time.perf_counter() - started
+            else:
+                if self.loaded:
+                    self.loader.texture_load_queue.discard(self)
+                if started:
+                    elapsed = time.perf_counter() - started
+                    stats = self.loader.upload_stats
+                    stats["steps"] += 1
+                    stats["seconds"] += elapsed
+                    stats["max_seconds"] = max(stats["max_seconds"], elapsed)
 
     def requeue(self):
         """Re-adds this unloaded texture to its loader's upload queue if it still has upload data."""

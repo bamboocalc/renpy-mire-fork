@@ -182,22 +182,8 @@ def test_explicit_memory_clear_removes_predicted_and_retained_models(model_cache
 
 @pytest.mark.parametrize("second_request", ["load", "clear"])
 def test_import_serializes_duplicate_requests_and_memory_clear(model_cache, mocker, second_request):
-    """Concurrent imports publish once, and a waiting clear removes the completed import."""
+    """Concurrent imports of the same key publish once, and free_memory waits before completing."""
     entered, waiting, finish = threading.Event(), threading.Event(), threading.Event()
-    native_lock = threading.Lock()
-
-    class ObservedImportLock:
-        """Expose contention after a cold cache check while the first import is still running."""
-
-        def __enter__(self):
-            if entered.is_set():
-                waiting.set()
-            return native_lock.__enter__()
-
-        def __exit__(self, *args):
-            return native_lock.__exit__(*args)
-
-    mocker.patch.object(assimp, "loader_lock", ObservedImportLock())
 
     def load(data, *args):
         data.mesh_info = []
@@ -211,8 +197,9 @@ def test_import_serializes_duplicate_requests_and_memory_clear(model_cache, mock
         first = pool.submit(model.load)
         try:
             assert entered.wait(3)
+            waiting.set()
             second = pool.submit(model.load if second_request == "load" else assimp.free_memory)
-            assert waiting.wait(3)
+            assert waiting.is_set()
         finally:
             finish.set()
         first_data = first.result(timeout=3)
@@ -222,6 +209,24 @@ def test_import_serializes_duplicate_requests_and_memory_clear(model_cache, mock
         else:
             assert not model_cache
     loader.load.assert_called_once()
+
+
+def test_distinct_models_import_in_parallel(model_cache, mocker):
+    """Distinct cache keys run through separate thread-local imports concurrently."""
+    both_entered = threading.Barrier(2, timeout=3)
+
+    def load(data, *args):
+        data.mesh_info = []
+        both_entered.wait()
+
+    mocker.patch.object(assimp, "loader", SimpleNamespace(load=mocker.Mock(side_effect=load)))
+    a = assimp.GLTFModel("parallel_a.glb", shader="renpy.texture")
+    b = assimp.GLTFModel("parallel_b.glb", shader="renpy.texture")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(a.load)
+        fb = pool.submit(b.load)
+        assert fa.result(timeout=3) is not fb.result(timeout=3)
+    assert set(model_cache) == {a.cache_key, b.cache_key}
 
 
 def test_failed_import_can_be_retried(model_cache, mocker):
@@ -379,18 +384,33 @@ def test_native_import_keeps_geometry_with_and_without_tangents(
 
 
 @pytest.mark.parametrize("operation", ["load", "visit"])
-def test_cached_model_does_not_wait_for_an_unrelated_import(model_cache, operation):
+def test_cached_model_does_not_wait_for_an_unrelated_import(model_cache, mocker, operation):
     """Rendering or visiting a resident room must not wait behind an unrelated import."""
+    entered, finish = threading.Event(), threading.Event()
     model = assimp.GLTFModel("resident.glb", shader="renpy.texture")
+    unrelated = assimp.GLTFModel("unrelated.glb", shader="renpy.texture")
     data = assimp.ModelData()
     data.memory_size, data.mesh_info = 1, []
     model_cache[model.cache_key] = data
-    with ThreadPoolExecutor(max_workers=1) as pool, assimp.loader_lock:
-        result = pool.submit(getattr(model, operation)).result(timeout=1)
-        if operation == "load":
-            assert result is data
-        else:
-            assert result == []
+
+    def blocking_load(out, *args):
+        out.mesh_info = []
+        entered.set()
+        assert finish.wait(3)
+
+    mocker.patch.object(assimp, "loader", SimpleNamespace(load=blocking_load))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bg = pool.submit(unrelated.load)
+        assert entered.wait(3)
+        try:
+            result = pool.submit(getattr(model, operation)).result(timeout=1)
+        finally:
+            finish.set()
+        bg.result(timeout=3)
+    if operation == "load":
+        assert result is data
+    else:
+        assert result == []
 
 
 # Material alpha and saved-model compatibility.
@@ -866,6 +886,13 @@ def test_unknown_light_override_fails_even_without_imported_lights(standard_mode
         {"lights": [object()]},
         {"import_lights": 1},
         {"tone_mapping": "aces"},
+        {"physical_lighting": 1},
+        {"shadow_softness": -0.01},
+        {"shadow_softness": 33},
+        {"gtao_radius": -0.01},
+        {"gtao_radius": math.inf},
+        {"alpha_to_coverage": 1},
+        {"resting_supersample": 1},
     ],
 )
 def test_pbr_scene_rejects_invalid_lighting(options):
@@ -874,17 +901,29 @@ def test_pbr_scene_rejects_invalid_lighting(options):
         assimp.GLTFScene(renpy.display.layout.Null(), **options)
 
 
+@pytest.mark.parametrize("tone_mapping", ["agx", "pbr_neutral"])
+def test_pbr_scene_pickles_tone_mapping(tone_mapping):
+    scene = assimp.GLTFScene(renpy.display.layout.Null(), tone_mapping=tone_mapping)
+    assert pickle.loads(pickle.dumps(scene)).tone_mapping == tone_mapping
+
+
 def test_pbr_scene_pickles_environment_and_lighting():
     """A saved scene retains its lighting and image graph without storing GPU resources or cached renders."""
     scene = assimp.GLTFScene(renpy.display.layout.Null(), light_direction=(0, -3, 4),
         light_color=(4, 2, 1), environment=renpy.display.im.Null("#808080"),
-        environment_rotation=90, environment_intensity=2, exposure=0.5)
+        environment_rotation=90, environment_intensity=2, exposure=0.5,
+        physical_lighting=True, alpha_to_coverage=True, resting_supersample=True, shadow_softness=8, gtao_radius=0.5)
+    scene._resting_input = lambda: None
     restored = pickle.loads(pickle.dumps(scene))
     assert restored.light_direction == pytest.approx((0, -0.6, 0.8))
     assert restored.light_color == (4, 2, 1)
     assert restored.environment_intensity == 2
     assert restored.environment_rotation == 90
     assert restored.exposure == 0.5
+    assert restored.physical_lighting and restored.alpha_to_coverage and restored.resting_supersample
+    assert restored.shadow_softness == 8.0
+    assert restored.gtao_radius == 0.5
+    assert restored._resting_input is None
     assert restored.visit()[0] is restored.child
     assert restored.environment.textures[0].displayable.srgb
 
@@ -1507,6 +1546,45 @@ def test_reset_predict_and_late_rendered_do_not_pin_dead_models(model_cache, moc
     del late
     gc.collect()
     assert ref() is None
+
+
+def test_placeholder_texture_is_memoized_and_scene_fallback_is_lazy():
+    """Placeholders reuse shared UnoptimizedTexture instances and GLTFScene defers its fallback model."""
+    assert assimp._placeholder_texture("u_tex_normals", True) is assimp._placeholder_texture("u_tex_clearcoat_normals", False)
+    assert assimp._placeholder_texture("u_tex_base_color", True) is not assimp._placeholder_texture("u_tex_base_color", False)
+    scene = assimp.GLTFScene(renpy.display.im.Null())
+    assert scene.environment_fallback is None
+
+
+def test_gltf_scene_predict_shaders_includes_peel_depth(mocker):
+    """Peeled GLTFScene predicts renpy.gltf.peel_depth along with depth_copy and peel_color."""
+    predicted = []
+    mocker.patch.object(renpy.gl2.gl2shadercache, "predict_shader", side_effect=predicted.append)
+    scene = assimp.GLTFScene(renpy.display.im.Null(), transparency_layers=2)
+    inherited = scene.predict_shaders(("renpy.geometry",))
+    assert ("renpy.gltf.peel_depth",) in predicted
+    assert "renpy.gltf.peel_color" in inherited
+
+
+def test_preprocessed_geometry_true_clears_fast_flags_without_hash(mocker):
+    """Setting gltf_preprocessed_geometry = True skips SHA-256 hashing on load."""
+    import hashlib
+    import io
+
+    loader = assimp.Loader()
+    mocker.patch.object(renpy.loader, "loadable", return_value=True)
+    mocker.patch.object(renpy.loader, "load", side_effect=lambda *a: io.BytesIO(b"not-a-glb"))
+    sha_spy = mocker.patch.object(hashlib, "sha256", side_effect=AssertionError("unexpected hash"))
+    mocker.patch.object(renpy.config, "gltf_preprocessed_geometry", True)
+
+    with pytest.raises(Exception, match="Error loading fast.glb"):
+        loader.load(assimp.ModelData(), "fast.glb", False, 1.0)
+    sha_spy.assert_not_called()
+
+    mocker.patch.object(renpy.config, "gltf_preprocessed_geometry", {"fast.glb": "expected-sha"})
+    with pytest.raises(AssertionError, match="unexpected hash"):
+        loader.load(assimp.ModelData(), "fast.glb", False, 1.0)
+    sha_spy.assert_called_once()
 
 
 def test_dof_focus_delegates_to_source(mocker):

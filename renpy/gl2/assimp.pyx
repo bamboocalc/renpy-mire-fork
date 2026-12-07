@@ -53,6 +53,7 @@ from assimpapi cimport (
     aiProcess_SplitLargeMeshes,
     aiProcess_FindDegenerates,
     aiProcess_JoinIdenticalVertices,
+    aiProcess_ImproveCacheLocality,
 
     aiScene,
     aiMesh,
@@ -115,7 +116,9 @@ import renpy
 
 from renpy.display.displayable import Displayable
 from renpy.display.matrix import Matrix
+from renpy.display.matrix cimport Matrix as CMatrix
 from renpy.display.render import IDENTITY, Render
+from renpy.display.render cimport Render as CRender, MATRIX_VIEW, MATRIX_PROJECTION
 from renpy.display.im import Data, unoptimized_texture, render_for_texture
 from renpy.gl2.gl2mesh3 cimport Mesh3, Point3
 from renpy.gl2.gl2model import GL2Model
@@ -320,17 +323,145 @@ def _ordered_textures(mesh_info_list, mesh_textures, root_textures):
     return list(dict.fromkeys(ordered))
 
 
+_PLACEHOLDER_TEXTURES = {}
+
+
+def _unoptimized_null(color, srgb=False):
+    key = (color, bool(srgb))
+    rv = _PLACEHOLDER_TEXTURES.get(key)
+    if rv is None:
+        rv = renpy.display.im.UnoptimizedTexture(renpy.display.im.Null(color), premultiply=False, srgb=bool(srgb))
+        _PLACEHOLDER_TEXTURES[key] = rv
+    return rv
+
+
 def _placeholder_texture(uniform_name, material):
     """Tiny neutral stand-in bound while a mesh's real textures stream in."""
     if uniform_name in ("u_tex_normals", "u_tex_clearcoat_normals"):
-        return renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#8080ff"), premultiply=False)
+        return _unoptimized_null("#8080ff")
     if uniform_name == "u_tex_emissive":
-        return renpy.display.im.UnoptimizedTexture(
-            renpy.display.im.Null("#000"), premultiply=False, srgb=bool(material))
+        return _unoptimized_null("#000", srgb=material)
     if uniform_name in ("u_tex_base_color", "u_tex_diffuse"):
-        return renpy.display.im.UnoptimizedTexture(
-            renpy.display.im.Null("#808080"), premultiply=False, srgb=bool(material))
-    return renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#fff"), premultiply=False)
+        return _unoptimized_null("#808080", srgb=material)
+    return _unoptimized_null("#fff")
+
+
+cdef void _collect_scene_descend(
+    object node,
+    CMatrix model,
+    CMatrix view,
+    CMatrix projection,
+    dict uniforms,
+    dict properties,
+    list meshes,
+    list lights,
+    bint imported,
+    dict merge_uniforms,
+    object vector_fn,
+    object unit_fn,
+    CMatrix identity,
+    int depth,
+    int recursion_limit,
+) except *:
+    if depth >= recursion_limit:
+        raise RecursionError("maximum recursion depth exceeded")
+    if not isinstance(node, CRender):
+        return
+    cdef CRender r = <CRender> node
+    cdef dict local_properties = r.properties
+    if local_properties is not None and local_properties.get("gltf_scene", False):
+        return
+
+    cdef CMatrix reverse = r.reverse
+    cdef int kind = r.matrix_kind
+    cdef dict props = properties | local_properties if local_properties else properties
+    if reverse is not None and kind == MATRIX_PROJECTION:
+        props = props | {"gltf_camera_projection": True}
+
+    cdef dict values = uniforms
+    if r.uniforms:
+        values = dict(uniforms)
+        for key, value in r.uniforms.items():
+            if key in values and key in merge_uniforms:
+                values[key] = merge_uniforms[key](values[key], value)
+            else:
+                values[key] = value
+
+    cdef CMatrix matrix
+    if local_properties is not None and (imported or not local_properties.get("gltf_imported_lights", False)):
+        for light, local in local_properties.get("gltf_lights", ()):
+            matrix = <CMatrix> (model * local)
+            position = matrix.transform(*light.position, components=3)
+            direction = (matrix.transform(*light.direction, w=0, components=3)
+                if light.kind != "point" else light.direction)
+            lights.append((light, vector_fn(position, "light position"), unit_fn(direction)))
+
+    cdef CMatrix m, v, p
+    if isinstance(r.mesh, Mesh3):
+        if reverse is None:
+            meshes.append((r, model, view, projection, values, props))
+        else:
+            m = <CMatrix> (model * reverse)
+            if kind == MATRIX_PROJECTION:
+                meshes.append((r, identity, identity, projection * view * m, values, props))
+            elif kind == MATRIX_VIEW:
+                meshes.append((r, identity, view * m, projection, values, props))
+            else:
+                meshes.append((r, m, view, projection, values, props))
+        return
+
+    cdef CMatrix cm = None
+    cdef CMatrix cv = None
+    cdef CMatrix cp = None
+    cdef object item
+    cdef object child
+    cdef double x, y
+
+    for item in r.children:
+        child, x, y, _focus, _main = item
+        if x or y:
+            m = <CMatrix> (model * CMatrix.coffset(x, y, 0))
+            if reverse is None:
+                v, p = view, projection
+            else:
+                m = <CMatrix> (m * reverse)
+                if kind == MATRIX_PROJECTION:
+                    m, v, p = identity, identity, <CMatrix> (projection * view * m)
+                elif kind == MATRIX_VIEW:
+                    m, v, p = identity, <CMatrix> (view * m), projection
+                else:
+                    v, p = view, projection
+        else:
+            if cm is None:
+                if reverse is None:
+                    cm, cv, cp = model, view, projection
+                else:
+                    m = <CMatrix> (model * reverse)
+                    if kind == MATRIX_PROJECTION:
+                        cm, cv, cp = identity, identity, <CMatrix> (projection * view * m)
+                    elif kind == MATRIX_VIEW:
+                        cm, cv, cp = identity, <CMatrix> (view * m), projection
+                    else:
+                        cm, cv, cp = m, view, projection
+            m, v, p = cm, cv, cp
+        _collect_scene_descend(
+            child, m, v, p, values, props, meshes, lights,
+            imported, merge_uniforms, vector_fn, unit_fn, identity, depth + 1, recursion_limit,
+        )
+
+
+def collect_scene_fast(root, int width, int height, bint imported=True):
+    """Typed Cython implementation of gltf.collect_scene without per-node closure allocations."""
+    cdef list meshes = []
+    cdef list lights = []
+    cdef CMatrix identity = <CMatrix> IDENTITY
+    cdef CMatrix proj = CMatrix.ctexture_projection(max(width, 1), max(height, 1))
+    gltf_mod = renpy.gl2.gltf
+    _collect_scene_descend(
+        root, identity, identity, proj, {}, {}, meshes, lights,
+        imported, renpy.config.merge_uniforms, gltf_mod.vector, gltf_mod.unit, identity, 0, sys.getrecursionlimit(),
+    )
+    return meshes, lights
 
 
 def _reveal_plane(mesh, world):
@@ -356,9 +487,13 @@ def _reveal_plane(mesh, world):
 
 
 def free_memory():
-    with loader_lock:
-        with cache_lock:
-            cache.clear()
+    global cache_generation
+    with cache_lock:
+        cache_generation += 1
+        cache.clear()
+        in_flight = list(loading.values())
+    for ev in in_flight:
+        ev.wait()
     _late_rendered.clear()
 
 
@@ -1026,12 +1161,22 @@ cdef class Loader:
 
         try:
             if not (scene or material or tangents) and filename.lower().endswith(".glb"):
-                expected = renpy.config.gltf_preprocessed_geometry.get(filename)
-                if expected is not None:
+                cfg = renpy.config.gltf_preprocessed_geometry
+                if cfg is True:
+                    expected = True
+                elif isinstance(cfg, dict):
+                    expected = cfg.get(filename)
+                elif isinstance(cfg, (set, frozenset, list, tuple)):
+                    expected = True if filename in cfg else None
+                else:
+                    expected = None
+                if expected is True:
+                    flags &= ~(aiProcess_JoinIdenticalVertices | aiProcess_FindDegenerates | aiProcess_ImproveCacheLocality)
+                elif expected is not None:
                     # Keep the same file open across verification and import, including files in archives.
                     self.import_file = renpy.loader.load(filename)
                     if _preprocessed_geometry_digest(self.import_file) == expected:
-                        flags &= ~(aiProcess_JoinIdenticalVertices | aiProcess_FindDegenerates)
+                        flags &= ~(aiProcess_JoinIdenticalVertices | aiProcess_FindDegenerates | aiProcess_ImproveCacheLocality)
 
             # File callbacks reacquire the GIL; native import and postprocessing need not hold it.
             with nogil:
@@ -1151,10 +1296,10 @@ cdef class Loader:
             path = path_string.data[:path_string.length].decode()
 
             if path.startswith("*"):
-                d = loader.model_data.embedded_textures[path]
+                d = self.model_data.embedded_textures[path]
 
             else:
-                d = renpy.easy.displayable(_local_file(loader.dirname + "/" + path))
+                d = renpy.easy.displayable(_local_file(self.dirname + "/" + path))
 
             rv = unoptimized_texture(d, premultiply=not self.material_alpha)
 
@@ -1658,11 +1803,20 @@ cdef class Loader:
         self.mesh_info[mesh_index] = info
         return info
 
-loader = Loader()
-"The loader used to load in imported models."
+loader = None
+"Optional loader override for tests; normal imports use a per-thread Loader."
 
 loader_lock = threading.Lock()
-"The lock used to protect the loader."
+"Legacy lock retained for external cache helpers (such as WeatherBake); parallel imports no longer contend on it."
+
+_thread_loader = threading.local()
+"Per-thread Loader instances so distinct glTF files import in parallel."
+
+loading = {}
+"In-flight cache keys mapped to threading.Event instances under cache_lock."
+
+cache_generation = 0
+"Incremented by free_memory() so in-flight imports do not repopulate a cleared cache."
 
 class GLTFModel(Displayable):
     """
@@ -1980,27 +2134,48 @@ class GLTFModel(Displayable):
 
         key = self.cache_key
 
-        with cache_lock:
-            model_data = cache.get(key)
-            if model_data is not None:
-                cache.move_to_end(key)
-                return model_data
-
-        with loader_lock:
-            # Recheck under the import lock, without blocking cache hits on that lock.
+        while True:
             with cache_lock:
                 model_data = cache.get(key)
                 if model_data is not None:
                     cache.move_to_end(key)
                     return model_data
+                ev = loading.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    loading[key] = ev
+                    gen = cache_generation
+                    break
+            ev.wait()
+
+        try:
+            active_loader = loader
+            if active_loader is None:
+                active_loader = getattr(_thread_loader, "loader", None)
+                if active_loader is None:
+                    active_loader = Loader()
+                    _thread_loader.loader = active_loader
 
             model_data = ModelData()
             options = (self.filename, self.tangents, self.zoom, self.material_alpha, self.material)
             if self.scene:
                 options += (True,)
-            loader.load(model_data, *options)
+
+            prev_loader = getattr(_thread_loader, "current", None)
+            _thread_loader.current = active_loader
+            try:
+                active_loader.load(model_data, *options)
+            finally:
+                _thread_loader.current = prev_loader
+
             with cache_lock:
-                cache[key] = model_data
+                if cache_generation == gen:
+                    cache[key] = model_data
+        finally:
+            with cache_lock:
+                if loading.get(key) is ev:
+                    del loading[key]
+            ev.set()
 
         return model_data
 
@@ -2568,6 +2743,9 @@ def _environment_render(model, st, at, shared_lookup=False):
     return rv
 
 
+_GLTF_TONE_MAPPERS = (None, "reinhard", "agx", "pbr_neutral")
+
+
 class GLTFScene(Displayable):
     """
     :doc: assimp
@@ -2689,6 +2867,23 @@ class GLTFScene(Displayable):
         ``"medium"`` uses 128 samples at that resolution, and ``"high"``
         uses 256 samples at 512 pixels. The default is ``"low"``.
 
+    `physical_lighting`
+        If true, filters shadows with a rotated disk and accounts for multiple
+        scattering and specular occlusion in environment lighting.
+
+    `shadow_softness`
+        Maximum PCSS search radius in texels at a 512-pixel shadow-map tile,
+        from 0 (disabled) to 32. The filter grows with the distance from the
+        blocker to the receiving surface.
+
+    `gtao_radius`
+        Radius in meters for half-resolution screen-space contact occlusion.
+        Zero (the default) disables it. Requires a shared scene projection
+        and is skipped for refraction, depth peeling, and guarded viewports.
+
+    `alpha_to_coverage`
+        If true, softens glTF MASK edges in an MSAA framebuffer on desktop OpenGL.
+
     `reflection_probes`
         A sequence of at most two :class:`GLTFReflectionProbe` objects. Probes
         fade into the global environment outside their boxes. Overlapping
@@ -2699,10 +2894,10 @@ class GLTFScene(Displayable):
         A nonnegative multiplier applied to the scene before tone mapping.
 
     `tone_mapping`
-        ``"reinhard"`` compresses HDR color into display range. None clips
-        color at 1.0 instead, which passes display-referred input, such as
-        models drawn with ``renpy.gltf.baked_srgb``, through unchanged. The
-        default is ``"reinhard"``.
+        Selects ``"reinhard"`` (default), ``"agx"`` for filmic contrast,
+        or ``"pbr_neutral"`` for a neutral highlight rolloff. None clips
+        color at 1.0, which preserves display-referred input such as models
+        drawn with ``renpy.gltf.baked_srgb`` at unit exposure.
 
     `msaa`
         Multisample anti-aliasing sample count for the scene render target:
@@ -2715,6 +2910,13 @@ class GLTFScene(Displayable):
         post-process shaders (such as :class:`GLTFDepthOfField` with
         ``mode="painterly"``) can sample smooth filtered levels. The default
         is False.
+
+    `resting_supersample`
+        If true, accumulates four Halton-jittered color samples over
+        successive frames once the input render has been unchanged for
+        0.12 seconds. While the input changes, uses the configured MSAA.
+        Depth stays at the unjittered pixel centers. Refraction and depth
+        peeling keep their usual path.
 
     Supported on desktop only. Requires OpenGL 3.0 and half-float color attachments.
     Unsupported renderers raise an error rather than silently clipping HDR.
@@ -2741,8 +2943,18 @@ class GLTFScene(Displayable):
     reflection_probes = ()
     reflection_models = ()
     tone_mapping = "reinhard"
+    physical_lighting = False
+    shadow_softness = 0.0
+    gtao_radius = 0.0
+    alpha_to_coverage = False
     msaa = 0
     mipmap = False
+    resting_supersample = False
+    _resting_input = None
+    _resting_since = None
+    _resting_color = None
+    _resting_count = 0
+    nosave = Displayable.nosave + ["_resting_input", "_resting_since", "_resting_color", "_resting_count"]
 
     def __init__(self, child, *, light_direction=(0, -1, 1), light_color=(3, 3, 3),
                  environment=None, environment_intensity=1.0, environment_rotation=0.0, exposure=1.0,
@@ -2751,6 +2963,8 @@ class GLTFScene(Displayable):
                  refraction_batch=True, depth_output=False, environment_quality="low", reflection_probes=(),
                  transparency_layers=0, refraction_margin=0.0, shadow_cascades=1, shadow_distance=50.0,
                  colored_shadows=False, caustics=False, tone_mapping="reinhard", msaa=0, mipmap=False,
+                 physical_lighting=False, alpha_to_coverage=False, resting_supersample=False, shadow_softness=0.0,
+                 gtao_radius=0.0,
                  **properties):
         super().__init__(**properties)
         self.child = renpy.easy.displayable(child)
@@ -2767,6 +2981,8 @@ class GLTFScene(Displayable):
         self.shadows = shadows
         self.shadow_size = shadow_size
         self.shadow_bias = renpy.gl2.gltf.number(shadow_bias, "shadow_bias", 0, 0.05)
+        self.shadow_softness = renpy.gl2.gltf.number(shadow_softness, "shadow_softness", 0, 32)
+        self.gtao_radius = renpy.gl2.gltf.number(gtao_radius, "gtao_radius", 0)
         if type(shadow_cascades) is not int or shadow_cascades not in (1, 2, 4):
             raise ValueError("shadow_cascades must be 1, 2, or 4.")
         self.shadow_cascades = shadow_cascades
@@ -2802,21 +3018,30 @@ class GLTFScene(Displayable):
             (environment_intensity, environment_rotation, exposure), 3, "environment/exposure")
         if min(*self.light_color, self.environment_intensity, self.exposure) < 0:
             raise ValueError("Light color, environment intensity, and exposure must be nonnegative.")
-        if tone_mapping not in ("reinhard", None):
-            raise ValueError("tone_mapping must be \"reinhard\" or None.")
+        if tone_mapping not in _GLTF_TONE_MAPPERS:
+            raise ValueError('tone_mapping must be "reinhard", "agx", "pbr_neutral", or None.')
         self.tone_mapping = tone_mapping
+        if type(physical_lighting) is not bool:
+            raise ValueError("physical_lighting must be a bool.")
+        self.physical_lighting = physical_lighting
+        if type(alpha_to_coverage) is not bool:
+            raise ValueError("alpha_to_coverage must be a bool.")
+        self.alpha_to_coverage = alpha_to_coverage
         if type(msaa) is not int or msaa not in (0, 2, 4, 8):
             raise ValueError("msaa must be 0, 2, 4, or 8.")
         self.msaa = msaa
         if type(mipmap) is not bool:
             raise ValueError("mipmap must be a bool.")
         self.mipmap = mipmap
+        if type(resting_supersample) is not bool:
+            raise ValueError("resting_supersample must be a bool.")
+        self.resting_supersample = resting_supersample
 
         self.environment_quality = environment_quality
         if environment_quality not in ("low", "medium", "high"):
             raise ValueError("environment_quality must be low, medium, or high.")
         self.environment = _environment_model(environment, environment_quality) if environment is not None else None
-        self.environment_fallback = _environment_model(renpy.display.im.Null("#000"), environment_quality)
+        self.environment_fallback = None
         self.reflection_probes = tuple(reflection_probes)
         if len(self.reflection_probes) > 2 or any(not isinstance(i, GLTFReflectionProbe) for i in self.reflection_probes):
             raise ValueError("reflection_probes must contain at most two GLTFReflectionProbe objects.")
@@ -2840,6 +3065,74 @@ class GLTFScene(Displayable):
         rv.child = child
         rv._duplicatable = child._duplicatable
         return rv
+
+    def _resting_scene(self, source, scene, st):
+        if self._resting_input is not source or self._resting_since is None or st < self._resting_since:
+            self._resting_input = source
+            self._resting_since = st
+            self._resting_color = None
+            self._resting_count = 0
+            renpy.display.render.redraw(self, 0.12)
+            return scene
+        remaining = 0.12 - (st - self._resting_since)
+        if remaining > 0.0001:
+            renpy.display.render.redraw(self, remaining)
+            return scene
+        if self._resting_count < 4:
+            size = scene.get_size()
+            # The first four Halton (2, 3) pairs, centered about their mean.
+            halton = ((0.5, 1 / 3), (0.25, 2 / 3), (0.75, 1 / 9), (0.125, 4 / 9))
+            x, y = halton[self._resting_count]
+            sample = Render(*size)
+            sample.add_property("gltf_target", {
+                "hdr": True, "depth_texture": True, "gltf_depth_required": True, "mipmap": False})
+            sample.add_shader("renpy.gltf.sample_jitter")
+            sample.add_uniform("u_gltf_jitter_px", (x - 0.40625, y - 7 / 18))
+            sample.blit(scene, (0, 0), focus=False)
+            self._resting_count += 1
+            color = Render(*size)
+            color.blit(sample, (0, 0), focus=False)
+            color.mesh = True
+            color.add_property("mesh_oversample", False)
+            color.add_property("gltf_target", {"hdr": True, "mipmap": self.mipmap})
+            if self._resting_color is not None:
+                color.add_shader("renpy.gltf.sample_average")
+                color.add_uniform("u_gltf_sample_history", self._resting_color)
+                color.add_uniform("u_gltf_sample_weight", 1 / self._resting_count)
+            else:
+                color.add_shader("renpy.texture")
+            self._resting_color = color
+            if self._resting_count < 4:
+                renpy.display.render.redraw(self, 0)
+        return self._resting_color
+
+    def _apply_gtao(self, color, depth_uniforms):
+        width, height = color.get_size()
+        half_width, half_height = max(1, round(width / 2)), max(1, round(height / 2))
+        occlusion = Render(half_width, half_height)
+        occlusion.mesh = renpy.gl2.gl2mesh2.Mesh2.texture_rectangle(0, 0, half_width, half_height, 0, 0, 1, 1)
+        occlusion.add_shader("renpy.geometry")
+        occlusion.add_shader("renpy.gltf.gtao")
+        occlusion.add_property("gltf_target", {"hdr": False, "msaa": 0, "mipmap": False})
+        for name, value in depth_uniforms.items():
+            occlusion.add_uniform(name, value)
+        occlusion.add_uniform("u_gltf_gtao_radius", self.gtao_radius)
+        occlusion.add_property("texture_wrap_gltf_scene_depth", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
+        occlusion.add_property("texture_scaling_gltf_scene_depth", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
+        shaded = Render(width, height)
+        shaded.mesh = True
+        shaded.blit(color, (0, 0), focus=False)
+        shaded.add_property("mesh_oversample", False)
+        shaded.add_property("gltf_target", {"hdr": True, "mipmap": self.mipmap, "msaa": 0})
+        shaded.add_shader("renpy.gltf.scene_depth")
+        shaded.add_shader("renpy.gltf.gtao_apply")
+        for name, value in depth_uniforms.items():
+            shaded.add_uniform(name, value)
+        shaded.add_uniform("u_gltf_gtao_radius", self.gtao_radius)
+        shaded.add_uniform("u_gltf_gtao", occlusion)
+        shaded.add_property("texture_scaling_gltf_scene_depth", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
+        shaded.add_property("texture_scaling_gltf_gtao", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
+        return shaded
 
     def render(self, width, height, st, at):
         if renpy.mobile or renpy.emscripten:
@@ -2866,6 +3159,8 @@ class GLTFScene(Displayable):
         lights = [entry for entry in lights if entry[0].intensity and any(entry[0].color)]
         scene = Render(width, height)
         scene_msaa = 0 if self.transparency_layers else self.msaa
+        if self.alpha_to_coverage and scene_msaa:
+            scene.add_property("gltf_alpha_to_coverage", True)
         if coverage is not None:
             scene.add_property("gltf_pixel_resolution", True)
             scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
@@ -2878,6 +3173,11 @@ class GLTFScene(Displayable):
         scene.add_uniform("u_gltf_light_color", self.light_color)
         if self.shadow_cascades > 1:
             scene.add_shader("renpy.gltf.cascades")
+        if self.physical_lighting:
+            scene.add_shader("renpy.gltf.advanced_lighting")
+        if self.shadows and self.shadow_softness:
+            scene.add_shader("renpy.gltf.contact_soft_shadows")
+            scene.add_uniform("u_gltf_shadow_softness", self.shadow_softness)
         for name, value in renpy.gl2.gltf.light_uniforms(lights, self.meters_per_unit).items():
             scene.add_uniform(name, value)
         shadow_plan = {} if self.colored_shadows and self.shadows and self.transmission else None
@@ -2912,8 +3212,7 @@ class GLTFScene(Displayable):
             background.add_property("gltf_target", {"hdr": True, "depth_texture": True,
                 "gltf_depth_required": True, "mipmap": True, "drawable_resolution": coverage is None})
         else:
-            background = render_for_texture(
-                renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#0000"), premultiply=False), 1, 1, st, at)
+            background = render_for_texture(_unoptimized_null("#0000"), 1, 1, st, at)
         scene.add_uniform("u_gltf_background", background)
         scene.add_uniform("u_gltf_background_depth", background)
         scene.add_property("texture_wrap_gltf_background", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
@@ -2927,7 +3226,10 @@ class GLTFScene(Displayable):
         scene.add_property("texture_wrap_tex_environment", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
         scene.add_property("texture_scaling_tex_environment", (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR))
         if self.environment is not None or self.reflection_probes or any("renpy.gltf.sheen" in record[0].shaders for record in meshes):
-            model = self.environment or self.environment_fallback or _environment_model(renpy.display.im.Null("#000"), self.environment_quality)
+            model = self.environment or self.environment_fallback
+            if model is None:
+                model = self.environment_fallback = _environment_model(
+                    renpy.display.im.Null("#000"), self.environment_quality)
             if self.reflection_probes:
                 cache = renpy.display.draw.texture_loader.environment_cache
                 # Copies of the scene share their environment models and can use the same atlas.
@@ -2944,8 +3246,7 @@ class GLTFScene(Displayable):
             else:
                 environment = _environment_render(model, st, at)
         else:
-            environment = render_for_texture(
-                renpy.display.im.UnoptimizedTexture(renpy.display.im.Null("#000"), premultiply=False), 1, 1, st, at)
+            environment = render_for_texture(_unoptimized_null("#000"), 1, 1, st, at)
         scene.add_uniform("u_tex_environment", environment)
         scene.add_uniform("u_gltf_environment_pages", float(1 + len(self.reflection_probes)))
         scene.add_uniform("u_gltf_probe_count", float(len(self.reflection_probes)))
@@ -2957,10 +3258,35 @@ class GLTFScene(Displayable):
         if self.transparency_layers and any(record[5].get("transparent", False) for record in meshes):
             scene = renpy.gl2.gltf.peeled_scene(scene, meshes, self.transparency_layers, refractive)
 
+        color = scene
+        if self.resting_supersample and not (refractive or coverage is not None or self.transparency_layers):
+            color = self._resting_scene(source, scene, st)
+        elif self._resting_input is not None:
+            self._resting_input = self._resting_since = self._resting_color = None
+            self._resting_count = 0
+        gtao = self.gtao_radius > 0 and not (refractive or coverage is not None or self.transparency_layers)
+        if self.depth_output or gtao:
+            projection = meshes[0][3] if meshes else Matrix.texture_projection(width, height)
+            if any(renpy.gl2.gltf.matrix_values(record[3]) != renpy.gl2.gltf.matrix_values(projection) for record in meshes):
+                if self.depth_output:
+                    raise ValueError("GLTFScene depth output requires one shared camera projection.")
+                gtao = False
+        if self.depth_output or gtao:
+            scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
+                "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
+                "drawable_resolution": coverage is None})
+            depth_uniforms = {
+                "u_gltf_scene_depth": scene,
+                "u_gltf_depth_inverse": projection.inverse(),
+                "u_gltf_depth_perspective": float(abs(projection.wdz) > 0.000001),
+                "u_gltf_depth_scale": self.meters_per_unit,
+            }
+            if gtao:
+                color = self._apply_gtao(color, depth_uniforms)
         rv = Render(*original_size)
-        rv.blit(scene, (0, 0), focus=coverage is None)
-        if coverage is not None:
-            # The output shader crops the expanded guard back onto the unexpanded child, which supplies focus.
+        rv.blit(color, (0, 0), focus=coverage is None and color is scene)
+        if coverage is not None or color is not scene:
+            # Cropped or accumulated output still gets focus from the original child.
             rv.depends_on(source, focus=True)
         rv.mesh = True
         rv.add_shader("renpy.gltf.output")
@@ -2970,7 +3296,7 @@ class GLTFScene(Displayable):
             rv.add_uniform("u_gltf_output_region", region)
             rv.add_property("texture_scaling_gltf_output_mask", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
         rv.add_uniform("u_gltf_exposure", self.exposure)
-        rv.add_uniform("u_gltf_tone_mapping", float(self.tone_mapping == "reinhard"))
+        rv.add_uniform("u_gltf_tone_mapping", float(_GLTF_TONE_MAPPERS.index(self.tone_mapping)))
         rv.add_property("hdr", True)
         rv.add_property("mipmap", self.mipmap)
         if scene_msaa:
@@ -2985,19 +3311,13 @@ class GLTFScene(Displayable):
             rv.add_property("mesh_oversample", False)
         rv.add_property("gltf_scene", True)
         if self.depth_output:
-            projection = meshes[0][3] if meshes else renpy.display.matrix.Matrix.texture_projection(width, height)
-            if any(renpy.gl2.gltf.matrix_values(record[3]) != renpy.gl2.gltf.matrix_values(projection) for record in meshes):
-                raise ValueError("GLTFScene depth output requires one shared camera projection.")
-            scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
-                "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
-                "drawable_resolution": coverage is None})
             rv.add_shader("renpy.gltf.scene_depth")
-            rv.add_uniform("u_gltf_scene_depth", scene)
+            for name, value in depth_uniforms.items():
+                rv.add_uniform(name, value)
+            if color is not scene:
+                rv.add_uniform("u_gltf_scene_color", color)
             # Shaders above the scene map a_tex_coord through this onto a guarded depth texture.
             rv.add_uniform("u_gltf_output_region", region)
-            rv.add_uniform("u_gltf_depth_inverse", projection.inverse())
-            rv.add_uniform("u_gltf_depth_perspective", float(abs(projection.wdz) > 0.000001))
-            rv.add_uniform("u_gltf_depth_scale", self.meters_per_unit)
             rv.add_property("texture_wrap_gltf_scene_depth", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
             rv.add_property("texture_scaling_gltf_scene_depth", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
         if profiler is not None:
@@ -3018,6 +3338,11 @@ class GLTFScene(Displayable):
         output = ("renpy.gltf.output",) + (("renpy.gltf.guard",) if self.refraction_margin else ())
         output += ("renpy.gltf.scene_depth",) if self.depth_output else ()
         renpy.gl2.gl2shadercache.predict_shader(shaders + output)
+        if self.resting_supersample:
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.sample_average",))
+        if self.gtao_radius:
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.gtao",))
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.scene_depth", "renpy.gltf.gtao_apply"))
         # Environment maps and shadow tiles draw in their own targets, without the scene's inherited parts.
         if self.environment is not None or self.environment_fallback is not None or self.reflection_probes:
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.environment",))
@@ -3025,6 +3350,10 @@ class GLTFScene(Displayable):
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow",))
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow_copy",))
         inherited = ("renpy.gltf.cascades",) if self.shadow_cascades > 1 else ()
+        if self.physical_lighting:
+            inherited += ("renpy.gltf.advanced_lighting",)
+        if self.shadows and self.shadow_softness:
+            inherited += ("renpy.gltf.contact_soft_shadows",)
         if self.colored_shadows and self.shadows and self.transmission:
             inherited += ("renpy.gltf.colored_shadows",)
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow", "renpy.gltf.shadow_glass"))
@@ -3034,6 +3363,7 @@ class GLTFScene(Displayable):
                 renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow", "renpy.gltf.shadow_glass", "renpy.gltf.caustic_data"))
                 renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.caustic_scatter",))
         if self.transparency_layers:
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.peel_depth",))
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.depth_copy",))
             inherited += ("renpy.gltf.peel_color",)
         if self.refraction_margin:
@@ -3073,6 +3403,9 @@ class GLTFDepthOfField(Displayable):
         hexagonal per-channel brush dilation in linear HDR; pair with
         ``GLTFScene(..., depth_output=True, mipmap=True)`` for smooth
         high-radius brushwork.
+        ``"layered"`` separates far blur from near blur so defocused
+        foreground can soften across the silhouette of what it occludes.
+        ``"layered_painterly"`` aligns those blur samples with local edges.
     """
 
     focus_distance = 5.0
@@ -3087,8 +3420,8 @@ class GLTFDepthOfField(Displayable):
         self.focus_distance = renpy.gl2.gltf.number(focus_distance, "focus_distance", 0.000001)
         self.focus_range = renpy.gl2.gltf.number(focus_range, "focus_range", 0.000001)
         self.max_blur = renpy.gl2.gltf.number(max_blur, "max_blur", 0, 32)
-        if mode not in ("blur", "painterly"):
-            raise ValueError('mode must be "blur" or "painterly".')
+        if mode not in ("blur", "painterly", "layered", "layered_painterly"):
+            raise ValueError('mode must be "blur", "painterly", "layered", or "layered_painterly".')
         self.mode = mode
 
     _duplicate = GLTFScene._duplicate
@@ -3105,9 +3438,30 @@ class GLTFDepthOfField(Displayable):
             raise ValueError("GLTFDepthOfField requires a GLTFScene with depth_output=True.")
         rv = Render(*source.get_size())
         rv.depends_on(source, focus=True)
-        rv.blit(scene, (0, 0), focus=False)
+        color = uniforms.get("u_gltf_scene_color", scene)
+        depth_uniforms = ("u_gltf_scene_depth", "u_gltf_depth_inverse", "u_gltf_depth_perspective", "u_gltf_depth_scale")
+        focus = (self.focus_distance, self.focus_range, self.max_blur)
+        if self.mode.startswith("layered") and self.max_blur > 0:
+            far = Render(*color.get_size())
+            far.blit(color, (0, 0), focus=False)
+            far.mesh = True
+            far.add_shader("renpy.gltf.scene_depth")
+            far.add_shader("renpy.gltf.dof_far")
+            for name in depth_uniforms:
+                far.add_uniform(name, uniforms[name])
+            far.add_uniform("u_gltf_dof_focus", focus)
+            far.add_uniform("u_gltf_dof_brush", float(self.mode == "layered_painterly"))
+            far.add_property("gltf_target", {"hdr": True, "mipmap": False})
+            far.add_property("texture_wrap_gltf_scene_depth", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
+            far.add_property("texture_scaling_gltf_scene_depth", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
+            rv.blit(far, (0, 0), focus=False)
+            rv.add_uniform("u_gltf_dof_source", color)
+            rv.add_uniform("u_gltf_dof_brush", float(self.mode == "layered_painterly"))
+            shader = "renpy.gltf.dof_near"
+        else:
+            rv.blit(color, (0, 0), focus=False)
+            shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
         rv.mesh = True
-        shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
         rv.add_shader(shader)
         if self.mode == "painterly":
             rv.add_property("texture_scaling_tex0", (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR_MIPMAP_LINEAR))
@@ -3119,9 +3473,9 @@ class GLTFDepthOfField(Displayable):
             rv.add_uniform("u_gltf_output_mask", source.uniforms["u_gltf_output_mask"])
             rv.add_uniform("u_gltf_output_region", source.uniforms["u_gltf_output_region"])
             rv.add_property("texture_scaling_gltf_output_mask", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
-        for name in ("u_gltf_scene_depth", "u_gltf_depth_inverse", "u_gltf_depth_perspective", "u_gltf_depth_scale"):
+        for name in depth_uniforms:
             rv.add_uniform(name, uniforms[name])
-        rv.add_uniform("u_gltf_dof_focus", (self.focus_distance, self.focus_range, self.max_blur))
+        rv.add_uniform("u_gltf_dof_focus", focus)
         rv.add_uniform("u_gltf_exposure", source.uniforms["u_gltf_exposure"])
         rv.add_uniform("u_gltf_tone_mapping", source.uniforms["u_gltf_tone_mapping"])
         rv.add_property("texture_wrap_gltf_scene_depth", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
@@ -3134,7 +3488,11 @@ class GLTFDepthOfField(Displayable):
         return [self.child]
 
     def predict_shaders(self, shaders):
-        shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
+        if self.mode.startswith("layered") and self.max_blur > 0:
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.dof_far", "renpy.gltf.scene_depth"))
+            shader = "renpy.gltf.dof_near"
+        else:
+            shader = "renpy.gltf.dof_painterly" if self.mode == "painterly" else "renpy.gltf.dof"
         renpy.gl2.gl2shadercache.predict_shader(shaders + (shader, "renpy.gltf.scene_depth"))
         child = self.child._target()
         if getattr(child, "refraction_margin", 0):
@@ -3213,11 +3571,12 @@ cdef public SDL_IOStream *assimp_load(const char *filename) nogil:
         fn = filename.decode("utf-8", "replace")
 
         try:
-            if (loader.import_file is not None or loader.import_data is not None) and fn.replace("\\", "/") == loader.filename.replace("\\", "/"):
-                if loader.import_file is not None:
-                    return IOFileLike(_ImportFileView(loader.import_file)).take()
+            active = getattr(_thread_loader, "current", None) or loader
+            if active is not None and (active.import_file is not None or active.import_data is not None) and fn.replace("\\", "/") == active.filename.replace("\\", "/"):
+                if active.import_file is not None:
+                    return IOFileLike(_ImportFileView(active.import_file)).take()
                 import io
-                f = io.BytesIO(loader.import_data)
+                f = io.BytesIO(active.import_data)
             else:
                 f = renpy.loader.load(_local_file(fn))
             return open_io(f).take()

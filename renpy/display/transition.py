@@ -366,8 +366,12 @@ class Dissolve(Transition):
             self.alpha = False
 
     time_warp = None
+    freeze_old = False
+    _frozen_old = None
+    _frozen_sub = None
+    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub"]
 
-    def __init__(self, time, old_widget=None, new_widget=None, alpha=False, time_warp=None, **properties):
+    def __init__(self, time, old_widget=None, new_widget=None, alpha=False, time_warp=None, freeze_old=False, **properties):
         super(Dissolve, self).__init__(time, **properties)
 
         self.time = time
@@ -376,6 +380,14 @@ class Dissolve(Transition):
         self.events = False
         self.alpha = alpha
         self.time_warp = time_warp
+        self.freeze_old = freeze_old
+        self._frozen_old = None
+        self._frozen_sub = None
+
+    def per_interact(self):
+        super(Dissolve, self).per_interact()
+        self._frozen_old = None
+        self._frozen_sub = None
 
     def predict_shaders(self, shaders):
         return _predict_mesh_shaders(self, shaders, "renpy.dissolve")
@@ -386,6 +398,8 @@ class Dissolve(Transition):
 
         if st >= self.time:
             self.events = True
+            self._frozen_old = None
+            self._frozen_sub = None
             return render(self.new_widget, width, height, st, at)
 
         complete = min(1.0, st / self.time)
@@ -393,7 +407,12 @@ class Dissolve(Transition):
         if self.time_warp is not None:
             complete = self.time_warp(complete)
 
-        bottom = render(self.old_widget, width, height, st, at)
+        if self.freeze_old:
+            if self._frozen_old is None:
+                self._frozen_old = render(self.old_widget, width, height, st, at)
+            bottom = self._frozen_old
+        else:
+            bottom = render(self.old_widget, width, height, st, at)
         top = render(self.new_widget, width, height, st, at)
 
         if renpy.config.dissolve_shrinks:
@@ -415,7 +434,12 @@ class Dissolve(Transition):
             if top.get_size() != target:
                 top = top.subsurface((0, 0, width, height))
             if bottom.get_size() != target:
-                bottom = bottom.subsurface((0, 0, width, height))
+                if self.freeze_old and self._frozen_sub is not None and self._frozen_sub[0] == target:
+                    bottom = self._frozen_sub[1]
+                else:
+                    bottom = bottom.subsurface((0, 0, width, height))
+                    if self.freeze_old:
+                        self._frozen_sub = (target, bottom)
 
             rv.mesh = True
             rv.add_shader("renpy.dissolve")
@@ -484,6 +508,10 @@ class ImageDissolve(Transition):
             self.alpha = False
 
     time_warp = None
+    freeze_old = False
+    _frozen_old = None
+    _frozen_sub = None
+    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub"]
 
     def __init__(
         self,
@@ -497,6 +525,7 @@ class ImageDissolve(Transition):
         old_widget=None,
         new_widget=None,
         time_warp=None,
+        freeze_old=False,
         **properties,
     ):
         # ramptype and ramp are now unused, but are kept for compatibility with
@@ -509,6 +538,9 @@ class ImageDissolve(Transition):
         self.events = False
         self.alpha = alpha
         self.time_warp = time_warp
+        self.freeze_old = freeze_old
+        self._frozen_old = None
+        self._frozen_sub = None
 
         if renpy.display.render.models:
             if not reverse:
@@ -576,16 +608,28 @@ class ImageDissolve(Transition):
     def predict_shaders(self, shaders):
         return _predict_mesh_shaders(self, shaders, "renpy.imagedissolve")
 
+    def per_interact(self):
+        super(ImageDissolve, self).per_interact()
+        self._frozen_old = None
+        self._frozen_sub = None
+
     def render(self, width, height, st, at):
         if renpy.game.less_updates or renpy.display.less_imagedissolve:
             return null_render(self, width, height, st, at)
 
         if st >= self.delay:
             self.events = True
+            self._frozen_old = None
+            self._frozen_sub = None
             return render(self.new_widget, width, height, st, at)
 
         image = render(self.image, width, height, st, at)
-        bottom = render(self.old_widget, width, height, st, at)
+        if self.freeze_old:
+            if self._frozen_old is None:
+                self._frozen_old = render(self.old_widget, width, height, st, at)
+            bottom = self._frozen_old
+        else:
+            bottom = render(self.old_widget, width, height, st, at)
         top = render(self.new_widget, width, height, st, at)
 
         if renpy.config.dissolve_shrinks:
@@ -615,7 +659,12 @@ class ImageDissolve(Transition):
             if top.get_size() != target:
                 top = top.subsurface((0, 0, width, height))
             if bottom.get_size() != target:
-                bottom = bottom.subsurface((0, 0, width, height))
+                if self.freeze_old and self._frozen_sub is not None and self._frozen_sub[0] == target:
+                    bottom = self._frozen_sub[1]
+                else:
+                    bottom = bottom.subsurface((0, 0, width, height))
+                    if self.freeze_old:
+                        self._frozen_sub = (target, bottom)
 
             ramp = self.ramplen
 

@@ -35,8 +35,8 @@ cdef class GLStateCache:
     # The currently bound shader program.
     cdef GLuint current_program
 
-    # The currently bound texture, for each of the first 8 texture units.
-    cdef GLuint current_texture[8]
+    # The currently bound texture, for each of the first 32 texture units.
+    cdef GLuint current_texture[32]
 
     # The currently active texture unit.
     cdef GLenum current_active_texture

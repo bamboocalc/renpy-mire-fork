@@ -207,6 +207,21 @@ def test_per_frame_scene_walks_leave_no_cycles(mocker):
     assert not leaked
 
 
+def test_scene_collection_respects_the_python_recursion_limit():
+    """Deep render trees raise a Python exception before exhausting the native call stack."""
+    import sys
+
+    root = Render(1, 1)
+    parent = root
+    for _ in range(sys.getrecursionlimit()):
+        child = Render(1, 1)
+        parent.blit(child, (0, 0))
+        parent = child
+
+    with pytest.raises(RecursionError):
+        gltf.collect_scene(root, 1, 1)
+
+
 def test_point_light_ignores_a_collapsed_direction_axis():
     """Node scale does not give a point light an orientation, even if it collapses the unused direction vector."""
     light = gltf.GLTFLight(position=(0, 0, 1))
@@ -533,3 +548,49 @@ def test_casts_reveal_shadow_skips_unrevealed_masked_and_blended_casters():
     assert gltf._casts_reveal_shadow({"u_material_gltf_alphamode": 2.0, "u_gltf_texture_reveal": 0.0}) is False
     assert gltf._casts_reveal_shadow({"u_material_transmission_factor": 0.8, "u_gltf_texture_reveal": 0.0}) is False
     assert gltf._casts_reveal_shadow({"u_material_transmission_factor": 0.8, "u_gltf_texture_reveal": 1.0}) is True
+
+
+def test_shadow_uniforms_reuses_empty_dummy_shadow_render():
+    """When no shadow jobs exist and a ShadowCache is active, the 1x1 dummy shadow Render is cached."""
+    from types import SimpleNamespace
+
+    cache = gltf.ShadowCache(1024 * 1024)
+    atlas, _ = gltf.shadow_uniforms([], [], 512, 0.0005, 1.0, False, False, cache=cache, owner=object())
+    assert "gltf_shadow_store" in atlas.properties
+    store_cache, token = atlas.properties["gltf_shadow_store"]
+    sentinel = SimpleNamespace(texture_width=1, texture_height=1, properties={"allocated_size": 8})
+    store_cache.store(token, sentinel)
+    cached, _ = gltf.shadow_uniforms([], [], 512, 0.0005, 1.0, False, False, cache=cache, owner=object())
+    assert cached is sentinel
+
+
+def test_collect_scene_handles_offsets_cameras_and_scene_cutoff():
+    """Cython collect_scene_fast collects nested meshes, camera matrices, and lights while stopping at nested scenes."""
+    import renpy.gl2.gl2draw
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    view_kind, proj_kind, _ = renpy.gl2.gl2draw.MATRIX_KINDS
+    root = Render(100, 100)
+    cam = Render(100, 100)
+    cam.reverse = Matrix.perspective(100, 100, 45, 0.1, 100)
+    cam.matrix_kind = proj_kind
+    light_holder = Render(100, 100)
+    light_holder.add_property("gltf_lights", ((gltf.GLTFLight("point", position=(1, 2, 3)), Matrix.identity()),))
+    mesh_render = Render(10, 10)
+    mesh_render.mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    nested = Render(10, 10)
+    nested.add_property("gltf_scene", True)
+    nested_mesh = Render(10, 10)
+    nested_mesh.mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    nested.blit(nested_mesh, (0, 0))
+    light_holder.blit(mesh_render, (4, 5))
+    light_holder.blit(nested, (0, 0))
+    cam.blit(light_holder, (0, 0))
+    root.blit(cam, (0, 0))
+
+    meshes, lights = gltf.collect_scene(root, 100, 100, imported=True)
+    assert len(meshes) == 1
+    assert meshes[0][0] is mesh_render
+    assert meshes[0][5].get("gltf_camera_projection", False) is True
+    assert len(lights) == 1
+    assert view_kind != proj_kind

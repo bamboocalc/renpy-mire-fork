@@ -22,6 +22,23 @@ init python:
 
         renpy.pygame.event.post(renpy.pygame.event.Event(event_type))
 
+    def test_gl2draw__window_action(action):
+        """Exercise a window transition through SDL or the same reset flags used by the interaction loop."""
+        if action == "resize":
+            renpy.pygame.display.get_window().resize((640, 480), opengl=True, fullscreen=False, maximized=False)
+        elif action == "fullscreen":
+            renpy.pygame.display.get_window().resize((800, 600), opengl=True, fullscreen=True, maximized=False)
+        elif action == "focus":
+            test_gl2draw__post(renpy.pygame.WINDOWFOCUSLOST)
+            test_gl2draw__post(renpy.pygame.WINDOWFOCUSGAINED)
+        elif action == "restore":
+            test_gl2draw__post(renpy.pygame.WINDOWMINIMIZED)
+            test_gl2draw__post(renpy.pygame.WINDOWRESTORED)
+        elif action == "reset":
+            renpy.display.interface.display_reset = True
+        elif action == "context":
+            test_gl2draw__force_new_context()
+
     class test_gl2draw__HeldTexture(renpy.Displayable):
         """
         Draws a texture loaded once with renpy.load_rgba, which is kept across display resets, as a creator-defined
@@ -73,6 +90,17 @@ label test_gl2draw__held_scene:
     return
 
 
+label test_gl2draw__tiled_scene:
+    # Exceed the actual GPU limit so cached tiles contain the GL2Model borders used by large game images.
+    $ test_gl2draw__tiled = im.Scale(im.Null("#f33"), renpy.display.draw.texture_loader.max_texture_width + 4, 16, optimize_bounds=False)
+    scene expression Solid("#336")
+    show expression test_gl2draw__tiled as test_gl2draw__image:
+        xysize (256, 64)
+        align (0.5, 0.5)
+    pause
+    return
+
+
 # ==============
 # === Tests ====
 # ==============
@@ -81,6 +109,24 @@ testsuite gl2draw:
     after testcase:
         if not screen "main_menu":
             run MainMenu(confirm=False, save=False)
+
+    testcase tiled_texture_survives_window_changes:
+        parameter action = ["resize", "fullscreen", "focus", "restore", "reset", "context"]
+        description "Large cached images keep drawing after ordinary window transitions and context recovery"
+
+        run Start("test_gl2draw__tiled_scene")
+        pause 0.3
+        $ test_gl2draw__before = renpy.exports.screenshot_to_bytes(None)
+
+        $ test_gl2draw__window_action(action)
+        pause 0.5
+        $ renpy.pygame.display.get_window().resize((800, 600), opengl=True, fullscreen=False, maximized=False)
+        pause 0.5
+
+        assert eval renpy.get_physical_size() == (800, 600)
+        assert eval not renpy.display.interface.window_minimized
+        assert eval not renpy.display.interface.gl_context_force_new
+        assert eval renpy.exports.screenshot_to_bytes(None) == test_gl2draw__before
 
     testcase force_new_context:
         description "The scene renders the same after the GL context is destroyed and recreated"

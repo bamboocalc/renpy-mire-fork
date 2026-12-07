@@ -4,6 +4,18 @@ Changelog (Ren'Py 7.x-)
 
 *There is also a list of* :doc:`incompatible changes <incompatible>`
 
+8.7.0
+=====
+
+Features
+--------
+
+``GLTFScene`` supports AgX and Khronos PBR Neutral tone mapping.
+Opt-in rendering options add rotated shadow filtering, multiple-scattering
+environment lighting, mask alpha-to-coverage, and resting-frame supersampling.
+``GLTFScene(gtao_radius=...)`` adds half-resolution contact occlusion.
+``GLTFDepthOfField`` adds layered foreground/background blur modes.
+
 .. _renpy-8.6.3:
 
 8.6.3

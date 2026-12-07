@@ -694,6 +694,37 @@ def test_texture_ready_tracks_gpu_upload_and_fallbacks(cache, draw):
     assert cache.texture_ready(dropped)
 
 
+@pytest.mark.parametrize("slot", range(5), ids=["tex0", "tex1", "tex2", "tex3", "uniform"])
+@pytest.mark.parametrize("requeue", ["resize", "prediction"])
+def test_model_texture_readiness_and_requeue(cache, draw, mocker, slot, requeue):
+    """Cached model textures stay uploadable after resize or prediction, including nested renders and uniforms."""
+    from renpy.gl2.gl2draw import GL2Draw
+
+    loader = TextureLoader(GL2Draw.__new__(GL2Draw))
+    tex = Texture((4, 4), loader)
+    tex.from_surface(renpy.display.pgrender.surface((4, 4), True), {"mipmap": False})
+    mocker.patch.object(tex, "load", side_effect=lambda **kwargs: setattr(tex, "loaded", True))
+    model = GL2Model((4, 4), None, ())
+    model.set_texture(slot, tex)
+    nested = GL2Model((4, 4), None, ())
+    nested.set_texture(0, model)
+    tiled = Render(4, 4)
+    tiled.blit(nested, (0, 0))
+    draw.load_texture.side_effect = lambda *args, **kwargs: tiled
+    image = im.Null((41, 42, 43, 255))
+    cache.get(image, predict=True, texture=True)
+    loader.dequeue_textures()
+
+    assert not cache.texture_ready(image)
+    assert loader.ready_one_texture() is False
+    if requeue == "resize":
+        cache.requeue_unloaded_textures()
+    else:
+        cache.preload_image(image)
+    assert loader.ready_one_texture() is True
+    assert cache.texture_ready(image)
+
+
 def test_decode_pool_auto_size_without_cpu_count(mocker, cache):
     """
     With preload_threads set to 0 (auto), get_decode_pool must not raise when os.cpu_count() returns None, which the

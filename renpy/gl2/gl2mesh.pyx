@@ -73,7 +73,7 @@ cdef GLuint upload_stream(GLStateCache cache, MeshBuffer* buffer, bint persisten
                 else:
                     cache.bind_array_buffer(buffer.name)
 
-                glBufferData(target, size, data, GL_DYNAMIC_DRAW)
+                glBufferData(target, size, data, GL_STATIC_DRAW if version == 1 else GL_DYNAMIC_DRAW)
                 buffer.version = version
                 buffer.size = size
 
@@ -175,7 +175,8 @@ cdef class Mesh:
 
     cdef void upload_buffers(Mesh self, GLStateCache cache, GLuint* vbo, GLuint* abo, GLuint* ibo) noexcept nogil:
         cdef bint small_mesh = self.points <= 4 and self.triangles <= 2
-        cdef bint persistent = self.draw_seen and (not small_mesh or self.draw_frame != cache.buffer_frame)
+        cdef bint large_mesh = self.points >= 64 or self.triangles >= 32
+        cdef bint persistent = large_mesh or (self.draw_seen and (not small_mesh or self.draw_frame != cache.buffer_frame))
 
         vbo[0] = upload_stream(cache, &self.buffers[SCRATCH_POSITION], persistent,
             self.point_version, SCRATCH_POSITION, GL_ARRAY_BUFFER,

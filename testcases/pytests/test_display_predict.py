@@ -98,3 +98,41 @@ def test_screen_node_pauses_only_when_yield_prediction(mocker, predicting, yield
     assert yields == ([None] if yield_prediction else [])
     assert spy.call_count == (1 if yield_prediction else 0)
     assert context.scope == {"ran": True}
+
+
+def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_until_expensive(mocker):
+    """prediction_task starts assimp.finish_predict before compiling shaders, and skips shader compiles when not expensive."""
+    events = []
+    mocker.patch.object(renpy.display.render, "check_at_shutdown", create=True)
+    mocker.patch.object(renpy.display.im.cache, "start_prediction")
+    mocker.patch.object(predict, "predict_registered_shaders", return_value=iter(()))
+    mocker.patch.object(predict, "predict_sleep", side_effect=lambda: iter((None,)))
+    mocker.patch.object(renpy.gl2.assimp, "finish_predict", side_effect=lambda: events.append("assimp"))
+    shader_checks = iter([True, True, False])
+    mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: next(shader_checks))
+    mocker.patch.object(
+        renpy.gl2.gl2shadercache,
+        "preload_predicted_shader",
+        side_effect=lambda: events.append(("shader", renpy.game.interface.tasks_expensive)),
+    )
+    iface = SimpleNamespace(tasks_expensive=False)
+    mocker.patch.object(renpy.game, "interface", iface)
+    mocker.patch.object(renpy.display.screen, "predict_screen_task", return_value=iter(()))
+
+    root = SimpleNamespace(visit=list)
+    mocker.patch.object(renpy.game, "context", return_value=SimpleNamespace(predict=lambda: ()))
+    mocker.patch.object(renpy.display.screen, "screens_by_name", {})
+    mocker.patch.object(renpy.config, "predict_screens", False)
+    mocker.patch.object(renpy.config, "predict_callbacks", [])
+    mocker.patch.object(renpy.config, "overlay_screens", [])
+    mocker.patch.object(renpy.store, "_predict_screen", {}, create=True)
+    mocker.patch.object(renpy.store, "_game_menu_screen", None, create=True)
+
+    task = predict.prediction_task(root)
+    assert next(task) is None
+    assert events == []
+    assert next(task) is None
+    assert events == ["assimp"]
+    iface.tasks_expensive = True
+    list(task)
+    assert events == ["assimp", ("shader", True)]

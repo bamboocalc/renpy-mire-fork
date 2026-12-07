@@ -356,68 +356,7 @@ def import_lights(document, zoom):
 
 def collect_scene(root, width, height, imported=True):
     """Follow Render's child-offset-before-reverse order without changing any cached Render or drawing GL."""
-    Render = renpy.display.render.Render
-    Matrix = renpy.display.matrix.Matrix
-    identity = renpy.display.render.IDENTITY
-    matrix_view, matrix_projection, _matrix_model = renpy.gl2.gl2draw.MATRIX_KINDS
-    meshes, lights = [], []
-
-    def descend(r, model, view, projection, uniforms, properties):
-        if not isinstance(r, Render):
-            return
-        local_properties = r.properties
-        if local_properties and local_properties.get("gltf_scene", False):
-            return
-        reverse, kind = r.reverse, r.matrix_kind
-        props = properties | local_properties if local_properties else properties
-        if reverse is not None and kind == matrix_projection:
-            props = props | {"gltf_camera_projection": True}
-        values = uniforms
-        if r.uniforms:
-            values = dict(uniforms)
-            for key, value in r.uniforms.items():
-                if key in values and key in renpy.config.merge_uniforms:
-                    values[key] = renpy.config.merge_uniforms[key](values[key], value)
-                else:
-                    values[key] = value
-        if local_properties and (imported or not local_properties.get("gltf_imported_lights", False)):
-            for light, local in local_properties.get("gltf_lights", ()):
-                matrix = model * local
-                position = matrix.transform(*light.position, components=3)
-                direction = (matrix.transform(*light.direction, w=0, components=3)
-                    if light.kind != "point" else light.direction)
-                lights.append((light, vector(position, "light position"), unit(direction)))
-
-        def transformed(x=0, y=0):
-            m = model * Matrix.offset(x, y, 0) if x or y else model
-            if reverse is None:
-                return m, view, projection
-            m = m * reverse
-            if kind == matrix_projection:
-                return identity, identity, projection * view * m
-            if kind == matrix_view:
-                return identity, view * m, projection
-            return m, view, projection
-
-        if isinstance(r.mesh, renpy.gl2.gl2mesh3.Mesh3):
-            m, v, p = transformed()
-            meshes.append((r, m, v, p, values, props))
-            return
-        # Models and their meshes usually share the same zero-offset transform.
-        centered = None
-        for child, x, y, _focus, _main in r.children:
-            if x or y:
-                m, v, p = transformed(x, y)
-            else:
-                if centered is None:
-                    centered = transformed()
-                m, v, p = centered
-            descend(child, m, v, p, values, props)
-
-    descend(root, identity, identity, Matrix.texture_projection(max(width, 1), max(height, 1)), {}, {})
-    # A recursive closure is a cycle, which would keep every mesh record until a garbage collection.
-    descend = None
-    return meshes, lights
+    return renpy.gl2.assimp.collect_scene_fast(root, width, height, imported)
 
 
 def peeled_scene(scene, meshes, layers, refractive):
@@ -803,6 +742,15 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
             shadow.add_property("frustum_cull", True)
             shadow.add_property("cull_face", None)
             target.blit(shadow, (0, 0))
+
+    if not jobs and cache is not None:
+        dummy_owner = cache.owner(cache)
+        cached = cache.get(dummy_owner, "empty_shadow", (1, 1))
+        if cached is not None:
+            return cached, output
+        atlas = target(1, 1, "shadow")
+        atlas.add_property("gltf_shadow_store", (cache, (cache.epoch, dummy_owner, "empty_shadow", (1, 1))))
+        return atlas, output
 
     if cache is None or columns * rows * tile_size * tile_size * 8 > cache.limit or not jobs:
         atlas = target(columns * tile_size, rows * tile_size, "shadow")

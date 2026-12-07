@@ -106,6 +106,17 @@ init python:
         renpy.pause(predict=True)
         return texture.loaded
 
+    def texture_upload__large():
+        import renpy.pygame as pygame
+        surface = pygame.Surface((4096, 2048), pygame.SRCALPHA, 32)
+        surface.fill((64, 0, 128, 255))
+        return renpy.display.draw.load_texture(surface, properties={"premultiplied": True, "mipmap": True})
+
+    def texture_upload__large_prediction():
+        texture = texture_upload__large()
+        renpy.pause(predict=True)
+        return texture.loaded, renpy.display.draw.texture_loader.get_diagnostics()["pending_textures"]
+
     def texture_upload__priority_in_progress():
         """A started chunked upload finishes before a smaller newly-queued texture takes over."""
         import renpy.pygame as pygame
@@ -132,6 +143,11 @@ label texture_upload_prediction_fixture:
     $ _upload_prediction_done = False
     $ _upload_prediction_done = texture_upload__prediction_pause()
     "Prediction finished."
+    return
+
+label texture_upload_large_prediction_fixture:
+    $ _upload_loaded, _upload_pending = texture_upload__large_prediction()
+    "Large texture ready."
     return
 
 testsuite texture_upload:
@@ -182,6 +198,13 @@ testsuite texture_upload:
         pause 0.01 until eval _upload_prediction_done timeout 10.0
         assert eval _upload_prediction_done
 
+    testcase prediction_waits_for_large_texture_uploads:
+        $ _upload_loaded = False
+        run Jump("texture_upload_large_prediction_fixture")
+        pause 0.01 until eval _upload_loaded timeout 10.0
+        assert eval _upload_loaded
+        assert eval not _upload_pending
+
     testcase in_progress_chunk_finishes_before_smaller_pending:
         assert eval texture_upload__priority_in_progress() == ["large", "small"]
 
@@ -197,12 +220,18 @@ init python:
         texture.load()
         return texture
 
+    def texture_reset__queued_upload():
+        texture = texture_upload__large()
+        renpy.display.draw.texture_loader.ready_one_texture()
+        return texture
+
 testsuite texture_context_reset:
 
     testcase survivors_release_nothing_after_reset:
         description "A texture and upload program from before a GL context reset free nothing that the new context reuses."
+        parameter queued_upload = [False, True]
 
-        $ _reset_old = texture_reset__make((255, 0, 0, 255))
+        $ _reset_old = texture_reset__queued_upload() if queued_upload else texture_reset__make((255, 0, 0, 255))
         run Function(test_gl2draw__force_new_context)
         pause 0.2
         $ _reset_new = texture_reset__make((0, 0, 255, 255))

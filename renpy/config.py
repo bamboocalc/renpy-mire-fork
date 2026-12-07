@@ -115,7 +115,7 @@ texture_upload_chunk_size = 0
 texture_free_chunk_size = 0
 
 # Use pixel unpack buffers for software surface uploads on desktop OpenGL.
-texture_upload_use_pbo = True
+texture_upload_use_pbo = False
 
 # Should a RawTexture of an image file use a .ktx2 file of the same name the GPU can use?
 compressed_textures = False

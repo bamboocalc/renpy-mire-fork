@@ -1181,7 +1181,11 @@ inside ``GLTFScene``. The baked geometry still writes actual GPU depth, so PBR
 glass in the same camera can refract it. The adapter does not convert custom
 texture slots into standard materials or add dynamic lighting to a bake.
 
-The scene's Reinhard tone mapping darkens and desaturates a bake that was
+For HDR renders, ``GLTFScene(..., tone_mapping="agx")`` applies an AgX
+approximation. ``tone_mapping="pbr_neutral"`` uses the Khronos PBR Neutral
+curve, which compresses highlights while retaining midtone colors.
+
+The scene's default Reinhard tone mapping darkens and desaturates a bake that was
 already display-referred. ``GLTFScene(..., tone_mapping=None)`` clips linear
 color at 1.0 and encodes it as sRGB, so baked models drawn without lights or
 exposure changes keep their original values::
@@ -1203,11 +1207,32 @@ a quarter pixel remain sharp, avoiding blur caused by depth reconstruction
 noise. A closer depth discontinuity rejects background-gather samples. Pass
 ``mode="painterly"`` for a mip-assisted soft painterly depth filter (pair with
 ``GLTFScene(..., depth_output=True, mipmap=True)`` for smooth high-radius
-brushwork), and ``msaa=4`` on ``GLTFScene`` for multisample anti-aliasing of
-scene geometry. This is an approximate defocus effect, not aperture ray tracing
+brushwork). ``mode="layered"`` separates far and near blur, so an out-of-focus
+foreground can soften beyond its original outline. Use ``mode="layered_painterly"``
+to align the blur with local edges. This is an approximate defocus effect, not aperture ray tracing
 or full foreground bokeh. All meshes must share one camera projection. Keep UI
 outside the effect, and recreate the displayable to change its settings with
 save/rollback support.
+
+``msaa=4`` on ``GLTFScene`` smooths geometry edges. On desktop OpenGL,
+``alpha_to_coverage=True`` uses those samples to soften glTF MASK edges.
+``resting_supersample=True`` starts with the regular MSAA render and combines
+four subpixel views in HDR when the scene settles. This keeps the center
+depth for other effects. Refraction and depth peeling retain their usual
+render path.
+
+``physical_lighting=True`` applies rotated disk shadow filtering,
+Kulla-Conty multiple-scattering compensation using the environment's diffuse
+irradiance, and view- and roughness-dependent specular occlusion.
+``shadow_softness`` enables percentage-closer soft shadows. It sets the
+maximum blocker-search radius in texels at a shadow-map tile size of 512.
+Larger values increase the range of softened shadow edges. The default is 0.
+
+``gtao_radius`` enables screen-space contact occlusion and gives the sampling
+radius in meters. The occlusion is rendered at half resolution and filtered
+against full-resolution depth before it modulates the linear scene color.
+The default is 0. It needs one shared camera projection and is skipped for
+refraction, guarded viewports, and depth peeling.
 
 A scene with ``depth_output=True`` also offers its depth to shaders applied
 above it, for example through a :class:`Transform` ``shader``. Such a shader

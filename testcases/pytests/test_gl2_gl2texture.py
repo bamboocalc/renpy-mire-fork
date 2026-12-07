@@ -193,3 +193,61 @@ def test_texture_loader_init_es32_hdr_and_anisotropy_guards():
     draw.gl_extensions = {"GL_EXT_color_buffer_half_float"}
     loader.init()
     assert loader.hdr_targets is True
+
+
+def test_recyclable_rtt_reuse_and_pending_free_bytes(loader):
+    """Recyclable RTTs reuse O(1) buckets and keep pending_free_bytes accurate."""
+    storage = ("rgba", 256, 256, 0)
+    rtt = make_loaded_texture(loader, 11)
+    rtt.storage = storage
+    del rtt
+
+    assert loader.free_list == []
+    assert loader.pending_free_bytes > 0
+    diag = loader.get_diagnostics()
+    assert diag["pending_free_bytes"] == loader.pending_free_bytes
+    assert diag["pending_free_textures"] == 1
+
+    assert loader.take_freed(storage) == 11
+    assert loader.pending_free_bytes == 0
+    assert loader.take_freed(storage) == 0
+
+
+def test_im_cleanout_does_not_drop_preloads_for_pending_free_bytes(mocker):
+    """High pending_free_bytes must not poison preload_dropped by failing cleanout()."""
+    cache = renpy.display.im.Cache()
+    mocker.patch.object(cache, "get_total_size", return_value=100)
+    mocker.patch.object(cache, "cache_limit", 1000)
+    mocker.patch.object(
+        renpy.display,
+        "draw",
+        mocker.Mock(texture_loader=mocker.Mock(pending_free_bytes=4000)),
+        create=True,
+    )
+    assert cache.cleanout() is True
+
+
+def test_ready_one_texture_defers_large_sync_upload_when_not_expensive(loader, mocker):
+    """During non-expensive frames, >=256 KiP synchronous uploads are deferred while small ones proceed."""
+    from types import SimpleNamespace
+
+    mocker.patch.object(renpy.game, "interface", SimpleNamespace(tasks_expensive=False))
+
+    large = Texture((512, 512), loader)
+    large.from_surface(renpy.display.pgrender.surface((512, 512), True), {"mipmap": False})
+    mocker.patch.object(large, "load")
+    assert loader.ready_one_texture() is False
+    large.load.assert_not_called()
+
+    small = Texture((64, 64), loader)
+    small.from_surface(renpy.display.pgrender.surface((64, 64), True), {"mipmap": False})
+    mocker.patch.object(small, "load", side_effect=lambda partial=False: setattr(small, "loaded", True))
+    assert loader.ready_one_texture() is True
+    small.load.assert_called_once()
+
+
+def test_msaa_cache_clears_on_new_context(loader):
+    """Multi-slot MSAA FBO cache is cleared on context replacement."""
+    loader.msaa_cache[(4, 0x8058, 1280, 720, True)] = (1, 2, 3)
+    loader.new_context()
+    assert len(loader.msaa_cache) == 0

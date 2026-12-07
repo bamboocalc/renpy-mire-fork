@@ -2548,14 +2548,18 @@ class Interface:
             renpy.plog(1, "start tasks (inexpensive)")
 
         minimum_prediction_time_ns = renpy.config.minimum_prediction_time_ns
+        self.tasks_expensive = expensive
 
-        while renpy.asynctask.run_for_ns(minimum_prediction_time_ns):
+        try:
+            while renpy.asynctask.run_for_ns(minimum_prediction_time_ns):
 
-            if not expensive:
-                break
+                if not expensive:
+                    break
 
-            if self.event_peek(False):
-                break
+                if self.event_peek(False):
+                    break
+        finally:
+            self.tasks_expensive = True
 
         if (
             self.force_prediction

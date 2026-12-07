@@ -45,7 +45,7 @@ cdef class GLStateCache:
         self.current_program = 0
         self.current_active_texture = 0
 
-        for i in range(8):
+        for i in range(32):
             self.current_texture[i] = 0
 
         self.blend_eq_rgb = 0
@@ -83,7 +83,7 @@ cdef class GLStateCache:
         # 0 is not GL_TEXTURE0, so this forces the first activate call.
         self.current_active_texture = 0
 
-        for i in range(8):
+        for i in range(32):
             self.current_texture[i] = 0
 
         # Force the GL blend state to Ren'Py's premultiplied alpha defaults.
@@ -162,7 +162,7 @@ cdef class GLStateCache:
         # 0 is not GL_TEXTURE0, so this forces the first activate call.
         self.current_active_texture = 0
 
-        for i in range(8):
+        for i in range(32):
             self.current_texture[i] = 0
 
         # No blend equation is zero, so this forces the next set_blend.
@@ -234,13 +234,13 @@ cdef class GLStateCache:
 
         self.activate_texture(unit)
 
-        if index < 8 and self.current_texture[index] != texture:
+        if index < 32 and self.current_texture[index] != texture:
             glBindTexture(texture_type, texture)
 
             self.current_texture[index] = texture
 
         # For units beyond the cached range, always bind.
-        elif index >= 8:
+        elif index >= 32:
             glBindTexture(texture_type, texture)
 
     cdef void set_blend(

@@ -116,6 +116,9 @@ cdef class GL2Draw:
     # Was the window maximized?
     cdef public bint maximized
 
+    cdef object _clear_color_key
+    cdef tuple _clear_color_rgb
+
     cdef bint context_uses_core_profile(self, object version) except *
 
     cdef void create_default_vao(self) noexcept nogil

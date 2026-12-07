@@ -43,7 +43,7 @@ init python:
         fragment_color = u_baked_test_color;
     """)
 
-    def assimp_integration__scene(blur=None, color=(0.25, 0.5, 0.75), glass=True, tone_mapping="reinhard", glass_blend=False, layers=0, margin=0.0, msaa=0, mipmap=False, mode="blur"):
+    def assimp_integration__scene(blur=None, color=(0.25, 0.5, 0.75), glass=True, tone_mapping="reinhard", glass_blend=False, layers=0, margin=0.0, msaa=0, mipmap=False, mode="blur", exposure=1.0):
         """Use only redistributable fixture geometry, with the same depth-in-alpha contract as a baked-room shader."""
         baked = Transform(GLTFModel("models/material-sided.gltf", zoom=100,
             shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(*color, 0.08)),
@@ -54,7 +54,7 @@ init python:
             children.append(assimp_pbr__plane(u_material_transmission_factor=1.0, u_material_ior=1.0, **blend))
         scene = GLTFScene(assimp_alpha__camera(*children), light_color=(0, 0, 0),
             meters_per_unit=0.01, depth_output=blur is not None, tone_mapping=tone_mapping, transparency_layers=layers,
-            refraction_margin=margin, msaa=msaa, mipmap=mipmap)
+            refraction_margin=margin, msaa=msaa, mipmap=mipmap, exposure=exposure)
         return GLTFDepthOfField(scene, max_blur=blur, focus_distance=6.0, mode=mode) if blur is not None else scene
 
     renpy.register_shader("assimp_integration.distance", glsl=300, variables="""
@@ -642,6 +642,22 @@ testsuite assimp_pbr:
 
         $ _pbr_pixel = assimp_pbr__pixels(assimp_pbr__plane(u_material_metallicfactor=1.0), light_color=(0, 0, 0), environment=im.Null("#fff"))
         assert eval assimp_alpha__close(_pbr_pixel, assimp_pbr__expected((1 - 0.69314718056,) * 3))
+
+    testcase physical_lighting_white_furnace:
+        parameter occluded = [False, True]
+        description "Multiple scattering conserves rough mirror energy and the specular lobe respects occlusion."
+
+        $ _rough_mirror = assimp_pbr__plane(u_material_metallicfactor=1.0, u_tex_lightmap=im.Null("#000" if occluded else "#fff"))
+        $ _pbr_pixel = assimp_pbr__pixels(_rough_mirror, light_color=(0, 0, 0), environment=im.Null("#fff"), physical_lighting=True)
+        assert eval assimp_alpha__close(_pbr_pixel, assimp_pbr__expected((0.0 if occluded else 1.0,) * 3))
+
+    testcase physical_lighting_colored_furnace:
+        description "A rough colored conductor matches cosine-weighted Kulla-Conty energy compensation."
+
+        $ _rough_mirror = assimp_pbr__plane((0.25, 0.5, 0.75, 1.0), u_material_metallicfactor=1.0)
+        $ _pbr_pixel = assimp_pbr__pixels(_rough_mirror, light_color=(0, 0, 0), environment=im.Null("#fff"), physical_lighting=True)
+        # At roughness 1, E(mu) = 1 - mu * log(1 + 1 / mu). This reference integrates E independently.
+        assert eval assimp_alpha__close(_pbr_pixel, assimp_pbr__expected((0.104461, 0.265706, 0.528853)))
 
     testcase environment_rotation:
         parameter rotation = [0, 180]
@@ -1683,6 +1699,16 @@ testsuite assimp_integration:
         $ _integrated_pixel = assimp_alpha__pixels(_integrated, ((200, 150),))[0]
         assert eval assimp_alpha__close(_integrated_pixel, (64, 128, 191, 255))
 
+    testcase hdr_tone_mapping:
+        parameter tone_mapping = ["agx", "pbr_neutral"]
+        parameter blur = [None, 0.0]
+        description "Both output paths tone-map an exposed HDR color before sRGB encoding."
+
+        $ _integrated = assimp_integration__scene(blur=blur, glass=False, tone_mapping=tone_mapping, exposure=4.0)
+        $ _integrated_pixel = assimp_alpha__pixels(_integrated, ((200, 150),))[0]
+        $ _expected = (162, 201, 228, 255) if tone_mapping == "agx" else (124, 181, 251, 255)
+        assert eval assimp_alpha__close(_integrated_pixel, _expected)
+
     testcase zoomed_refractive_depth_of_field:
         description "A zoomed refractive DoF pass shares drawable resolution with its depth and color textures."
         $ _integrated = Transform(assimp_integration__scene(blur=8, tone_mapping=None), zoom=2.0)
@@ -1722,13 +1748,69 @@ testsuite assimp_integration:
 
     testcase focus:
         parameter focused = [False, True]
+        parameter mode = ["blur", "layered", "layered_painterly"]
         description "Perspective depth reconstruction keeps the focal plane sharp and blurs an out-of-focus checker."
 
         $ _integrated_background = Transform(GLTFModel("models/material-refraction-checker.gltf", shader="renpy.gltf.pbr", zoom=200), xpos=200, ypos=150, zpos=-100)
         $ _integrated_scene = GLTFScene(assimp_alpha__camera(_integrated_background), light_color=(0, 0, 0), depth_output=True, meters_per_unit=0.01)
-        $ _integrated_dof = GLTFDepthOfField(_integrated_scene, focus_distance=6.0 if focused else 1.0, focus_range=0.2, max_blur=12)
+        $ _integrated_dof = GLTFDepthOfField(_integrated_scene, focus_distance=6.0 if focused else 1.0, focus_range=0.2, max_blur=12, mode=mode)
         $ _integrated_pixel = assimp_alpha__pixels(_integrated_dof, ((200, 150),))[0]
         assert eval (max(_integrated_pixel[0], _integrated_pixel[2]) > 180 and min(_integrated_pixel[0], _integrated_pixel[2]) < 3 if focused else min(_integrated_pixel[0], _integrated_pixel[2]) > 30)
+
+    testcase layered_foreground_blur:
+        parameter mode = ["layered", "layered_painterly"]
+        description "The near pass blurs a foreground checker in front of the focus plane."
+
+        $ _near_card = Transform(GLTFModel("models/material-refraction-checker.gltf", shader="renpy.gltf.pbr", zoom=200), xpos=200, ypos=150, zpos=-100)
+        $ _near_scene = GLTFScene(assimp_alpha__camera(_near_card), light_color=(0, 0, 0), depth_output=True, meters_per_unit=0.01)
+        $ _near_effect = GLTFDepthOfField(_near_scene, focus_distance=9.0, focus_range=0.2, max_blur=12, mode=mode)
+        $ _near_pixel = assimp_alpha__pixels(_near_effect, ((200, 150),))[0]
+        assert eval min(_near_pixel[0], _near_pixel[2]) > 30
+
+    testcase mask_alpha_to_coverage:
+        description "MASK coverage softens texture cutouts under desktop MSAA and preserves fully covered color."
+
+        $ _mask_card = Transform(GLTFModel("models/alpha-mask.gltf", zoom=100, shader="renpy.gltf.unlit"), xpos=200, ypos=150, zrotate=13)
+        $ _mask_cam = assimp_alpha__camera(_mask_card)
+        $ _mask_hard = GLTFScene(_mask_cam, light_color=(0, 0, 0), tone_mapping=None, msaa=4)
+        $ _mask_soft = GLTFScene(_mask_cam, light_color=(0, 0, 0), tone_mapping=None, msaa=4, alpha_to_coverage=True)
+        assert eval assimp_alpha__pixels(_mask_hard) == assimp_alpha__pixels(_mask_soft)
+        $ _mask_has_msaa = renpy.get_renderer_info()["renderer"] == "gl2" and renpy.display.draw.texture_loader.max_samples >= 4
+        assert eval not _mask_has_msaa or assimp_integration__partial_alpha(_mask_soft) > assimp_integration__partial_alpha(_mask_hard)
+
+    testcase gtao_contact:
+        description "Half-resolution GTAO darkens the receiver only near a foreground edge and preserves depth output."
+
+        $ _gtao_receiver = Transform(GLTFModel("models/alpha-opaque.gltf", zoom=105, shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(0.65, 0.65, 0.65, 1.0)), xpos=200, ypos=150)
+        $ _gtao_occluder = Transform(GLTFModel("models/alpha-opaque.gltf", zoom=25, shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(0.65, 0.65, 0.65, 1.0)), xpos=235, ypos=150, zpos=20)
+        $ _gtao_camera = assimp_alpha__camera(_gtao_receiver, _gtao_occluder)
+        $ _gtao_off = GLTFScene(_gtao_camera, depth_output=True, tone_mapping=None, meters_per_unit=0.01)
+        $ _gtao_on = GLTFScene(_gtao_camera, depth_output=True, tone_mapping=None, meters_per_unit=0.01, gtao_radius=0.7)
+        $ _gtao_samples = ((150, 150), (204, 150), (205, 150), (206, 150), (207, 150), (208, 150))
+        $ _gtao_a = assimp_alpha__pixels(_gtao_off, _gtao_samples)
+        $ _gtao_b = assimp_alpha__pixels(_gtao_on, _gtao_samples)
+        assert eval _gtao_a[0] == _gtao_b[0]
+        assert eval all(base[3] == shaded[3] for base, shaded in zip(_gtao_a, _gtao_b))
+        assert eval any(base[0] - shaded[0] >= 5 for base, shaded in zip(_gtao_a[1:], _gtao_b[1:]))
+        $ _gtao_depth = ((150, 150), (235, 150))
+        assert eval assimp_alpha__pixels(Transform(_gtao_off, shader="assimp_integration.distance"), _gtao_depth) == assimp_alpha__pixels(Transform(_gtao_on, shader="assimp_integration.distance"), _gtao_depth)
+
+    testcase resting_supersample:
+        description "A stationary opaque scene settles into four jittered samples and drops its cache when its input changes."
+
+        $ _ss_card = Transform(GLTFModel("models/material-sided.gltf", zoom=100, shader=("assimp_baked.depth", "renpy.gltf.baked_srgb"), u_baked_test_color=(0.25, 0.5, 0.75, 1.0)), xpos=200, ypos=150, zrotate=20)
+        $ _ss_cam = assimp_alpha__camera(_ss_card)
+        $ _ss_scene = GLTFScene(_ss_cam, light_color=(0, 0, 0), tone_mapping=None, msaa=4, resting_supersample=True)
+        $ renpy.show("assimp_resting_probe", what=_ss_scene, layer="screens", zorder=200, at_list=[Transform(pos=(0, 0))])
+        $ renpy.restart_interaction()
+        # The displayed copy owns the samples and uses the live camera timebase.
+        $ _ss_shown = renpy.game.context().scene_lists.get_displayable_by_tag("screens", "assimp_resting_probe").child
+        pause 0.02 until eval _ss_shown._resting_count == 4 timeout 2.0
+        assert eval assimp_alpha__close(assimp_scene__screen_pixel(200), (64, 128, 191, 255))
+        $ renpy.display.render.invalidate(_ss_shown.child)
+        pause 0.01 until eval _ss_shown._resting_count == 0 timeout 1.0
+        $ renpy.hide("assimp_resting_probe", layer="screens")
+        $ renpy.restart_interaction()
 
     testcase msaa_and_mipmap:
         description "GLTFScene MSAA resolves oblique edges smoothly and preserves glass transmission and depth output."
@@ -1795,6 +1877,30 @@ testsuite assimp_shadow_cache:
 
     after testcase:
         $ renpy.display.draw.set_gltf_profiling(False)
+
+    testcase rotated_disk_pcf:
+        description "The rotated disk changes shadow edge sampling, with stable results when the scene is unchanged."
+
+        $ _disk_legacy = assimp_shadow__sample(assimp_shadow__scene(), 0.0)
+        $ _disk_scene = assimp_shadow__scene()
+        $ _disk_scene.physical_lighting = True
+        $ _disk_first = assimp_shadow__sample(_disk_scene, 0.0)
+        $ _disk_second = assimp_shadow__sample(_disk_scene, 0.1)
+        assert eval _disk_first["hash"] != _disk_legacy["hash"]
+        assert eval _disk_first == _disk_second
+
+    testcase contact_hardening_shadows:
+        parameter kind = ["directional", "point", "spot"]
+        description "A blocker-dependent radius changes the filtered edge for orthographic, radial, and perspective maps."
+
+        $ _pcss_scene = assimp_shadow__scene(kind)
+        $ _pcss_scene.physical_lighting = True
+        $ _pcss_fixed = assimp_shadow__sample(_pcss_scene, 0.0)
+        $ _pcss_scene = assimp_shadow__scene(kind)
+        $ _pcss_scene.physical_lighting = True
+        $ _pcss_scene.shadow_softness = 24.0
+        $ _pcss_soft = assimp_shadow__sample(_pcss_scene, 0.0)
+        assert eval _pcss_fixed["hash"] != _pcss_soft["hash"]
 
     testcase reuse_and_invalidation:
         parameter kind = ["directional", "point", "spot"]
