@@ -48,13 +48,15 @@ init python:
     def target_reuse__redraw(mipmap, hdr=True):
         """Replaces a dead red target with an empty one before the frame's cleanup."""
         loader = renpy.display.draw.texture_loader
-        loader.cleanup()
+        loader.cleanup(flush=True)
         old = target_reuse__make("#f00", mipmap=mipmap, hdr=hdr)
         red = target_reuse__sample(old)[:3]
         near = target_reuse__sample(old.depth_texture)[0] < 255 if hdr else True
         numbers = (old.number, old.depth_texture.number) if hdr else (old.number,)
         size = loader.get_texture_size()
         old = None
+        if not hdr:
+            loader.cleanup()
         new = target_reuse__make(mipmap=mipmap, hdr=hdr)
         new_numbers = (new.number, new.depth_texture.number) if hdr else (new.number,)
         return dict(red=red, near=near,
@@ -100,7 +102,7 @@ init python:
     def target_reuse__released():
         """Returns whether cleanup still frees a target that nothing reused."""
         loader = renpy.display.draw.texture_loader
-        loader.cleanup()
+        loader.cleanup(flush=True)
         before = loader.get_texture_size()
         target = target_reuse__make("#f00")
         target = None

@@ -676,6 +676,9 @@ def reload_all():
     # Quit audio.
     renpy.audio.audio.quit()
 
+    # Release the TTS backend.
+    renpy.display.tts.quit()
+
     # Reset the styles.
     renpy.style.reset()  # type: ignore
 

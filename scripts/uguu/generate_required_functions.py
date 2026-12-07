@@ -12,6 +12,7 @@ OPTIONAL_FUNCTIONS = {
     "glGetQueryiv",
     "glCompressedTexImage2D",
     "glGetProgramBinary",
+    "glInvalidateFramebuffer",
     "glProgramBinary",
     "glProgramParameteri",
     "glRenderbufferStorageMultisample",

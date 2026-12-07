@@ -21,7 +21,6 @@ required_functions = [
     "glClearColor",
     "glColorMask",
     "glCompileShader",
-    "glCopyTexImage2D",
     "glCopyTexSubImage2D",
     "glCreateProgram",
     "glCreateShader",
