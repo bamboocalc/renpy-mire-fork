@@ -513,6 +513,37 @@ def test_get_textures_decodes_on_the_pool_and_uploads(mocker, cache, draw):
     draw.ready_one_texture.assert_not_called()
 
 
+def test_get_textures_finishes_pending_and_single_missing_textures(mocker, cache, draw):
+    """Queued unloaded textures and a single remaining uncached image both finish synchronously in get_textures()."""
+    from renpy.gl2.gl2draw import GL2Draw
+
+    loader = TextureLoader(GL2Draw.__new__(GL2Draw))
+    pending_tex = Texture((4, 4), loader)
+    pending_tex.from_surface(renpy.display.pgrender.surface((4, 4), True), {"mipmap": False})
+    ready_threads = []
+    mocker.patch.object(
+        pending_tex,
+        "load",
+        side_effect=lambda **kwargs: (ready_threads.append(threading.current_thread()), setattr(pending_tex, "loaded", True)),
+    )
+
+    single_tex = RecordingTexture()
+    pending_img = im.Null((11, 12, 13, 255))
+    single_img = im.Null((21, 22, 23, 255))
+
+    draw.load_texture.side_effect = [pending_tex, single_tex]
+    cache.get(pending_img, predict=True, texture=True)
+    assert not cache.texture_ready(pending_img)
+
+    mocker.patch.object(cache, "get_decode_pool", return_value=None)
+    cache.get_textures([pending_img, single_img])
+
+    assert cache.texture_ready(pending_img)
+    assert ready_threads == [threading.current_thread()]
+    assert single_tex.upload_threads == [threading.current_thread()]
+    draw.ready_one_texture.assert_not_called()
+
+
 class RecordingTexture(GL2Model):
     """Records upload requests without needing a GPU or a live graphics context."""
 

@@ -371,31 +371,53 @@ class Cache:
     def get_textures(self, images: list[Any]):
         """
         Decodes the uncached images among `images` in parallel on the decode pool, and uploads each texture as it
-        finishes, so a render that needs many textures waits for about the slowest one instead of their sum.
+        finishes (including already-cached unloaded textures), so a render waits for the slowest one instead of their sum.
         """
 
-        pool = self.get_decode_pool()
+        missing = []
+        pending = []
 
-        missing = list(dict.fromkeys(
-            i for i in images if isinstance(i, ImageBase) and ((ce := self.cache.get(i)) is None or ce.texture is None)
-        ))
+        with self.lock:
+            for image in dict.fromkeys(images):
+                if not isinstance(image, ImageBase):
+                    continue
+                ce = self.cache.get(image)
+                if ce is None or ce.texture is None:
+                    missing.append(image)
+                elif not self._texture_loaded(ce.texture):
+                    pending.append(ce.texture)
 
-        if pool is None or len(missing) < 2:
-            return
+        if missing:
+            pool = self.get_decode_pool()
 
-        futures = {pool.submit(self.preload_texture, i): i for i in missing}
-        for future in as_completed(futures):
-            try:
-                future.result()
-            except renpy.game.CONTROL_EXCEPTIONS:
-                raise
-            except Exception:
-                # The render loads the image again on this thread, which reports the error.
-                continue
+            if pool is not None and len(missing) >= 2:
+                futures = {pool.submit(self.preload_texture, i): i for i in missing}
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except renpy.game.CONTROL_EXCEPTIONS:
+                        raise
+                    except Exception:
+                        # The render loads the image again on this thread, which reports the error.
+                        continue
 
-            ce = self.cache.get(futures[future])
-            if ce is not None and ce.texture is not None:
-                self._ready_texture(ce.texture)
+                    ce = self.cache.get(futures[future])
+                    if ce is not None and ce.texture is not None:
+                        self._ready_texture(ce.texture)
+            elif len(missing) == 1:
+                try:
+                    self.preload_texture(missing[0])
+                except renpy.game.CONTROL_EXCEPTIONS:
+                    raise
+                except Exception:
+                    pass
+                else:
+                    ce = self.cache.get(missing[0])
+                    if ce is not None and ce.texture is not None:
+                        self._ready_texture(ce.texture)
+
+        for texture in pending:
+            self._ready_texture(texture)
 
     def _ready_texture(self, texture):
         """Finishes demanded textures without draining unrelated prediction uploads."""
