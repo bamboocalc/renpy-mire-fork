@@ -219,6 +219,11 @@ def decode_radiance(bytes data, Py_ssize_t offset, int major, int minor,
     (pixels, None), or (None, reason) when the pixel data is invalid.
     """
 
+    if offset < 0:
+        raise ValueError("offset must not be negative.")
+    if major <= 0 or minor <= 0 or major > 32767 or minor > 32767 or <Py_ssize_t> major * minor > 64 * 1024 * 1024:
+        raise ValueError("Radiance HDR dimensions exceed supported bounds.")
+
     cdef Py_ssize_t width = minor if y_first else major
     cdef Py_ssize_t height = major if y_first else minor
     cdef Py_ssize_t size = len(data)

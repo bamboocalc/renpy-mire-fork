@@ -140,7 +140,8 @@ def shadow_signature(record, transmission, *, colored=False):
     if uniforms.get("u_material_gltf_alphamode", 0) > 0.5:
         names.extend(("u_material_gltf_alphacutoff",))
         bindings.append("base_color")
-        alpha = uniforms.get("u_color_base", (1, 1, 1, 1))[3]
+        base = uniforms.get("u_color_base", (1, 1, 1, 1))
+        alpha = base[3] if isinstance(base, (list, tuple)) and len(base) >= 4 else 1.0
     else:
         alpha = 1.0
     if transmission and uniforms.get("u_material_transmission_factor", 0) > 0:
@@ -247,13 +248,11 @@ class GLTFLight(renpy.display.displayable.Displayable):
         self.intensity = number(intensity, "intensity", 0)
         for channel in self.color:
             number(channel * self.intensity, "light radiance", 0)
-        self.range = None if range is None else number(range, "range", 0)
-        if self.range == 0:
-            raise ValueError("Light range must be positive.")
+        self.range = None if range is None else number(range, "range", 1e-6)
         if self.kind == "directional" and self.range is not None:
             raise ValueError("Directional lights do not have a range.")
         self.inner_cone_angle = number(inner_cone_angle, "inner_cone_angle", 0, math.pi / 2)
-        self.outer_cone_angle = number(outer_cone_angle, "outer_cone_angle", 0, math.pi / 2)
+        self.outer_cone_angle = number(outer_cone_angle, "outer_cone_angle", 1e-4, math.pi / 2)
         if self.inner_cone_angle >= self.outer_cone_angle:
             raise ValueError("The inner cone must be smaller than the outer cone.")
         if type(cast_shadows) is not bool or not isinstance(name, str):

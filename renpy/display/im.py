@@ -404,17 +404,18 @@ class Cache:
                     ce = self.cache.get(futures[future])
                     if ce is not None and ce.texture is not None:
                         self._ready_texture(ce.texture)
-            elif len(missing) == 1:
-                try:
-                    self.preload_texture(missing[0])
-                except renpy.game.CONTROL_EXCEPTIONS:
-                    raise
-                except Exception:
-                    pass
-                else:
-                    ce = self.cache.get(missing[0])
-                    if ce is not None and ce.texture is not None:
-                        self._ready_texture(ce.texture)
+            else:
+                for image in missing:
+                    try:
+                        self.preload_texture(image)
+                    except renpy.game.CONTROL_EXCEPTIONS:
+                        raise
+                    except Exception:
+                        pass
+                    else:
+                        ce = self.cache.get(image)
+                        if ce is not None and ce.texture is not None:
+                            self._ready_texture(ce.texture)
 
         for texture in pending:
             self._ready_texture(texture)

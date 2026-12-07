@@ -594,3 +594,143 @@ def test_collect_scene_handles_offsets_cameras_and_scene_cutoff():
     assert meshes[0][5].get("gltf_camera_projection", False) is True
     assert len(lights) == 1
     assert view_kind != proj_kind
+
+
+def test_gltf_scene_resting_supersample_invalidation_and_msaa(mocker):
+    """Resting supersample resets on generation/killed/_duplicate, omits MSAA on accumulated output, and keeps depth."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    loader = SimpleNamespace(generation=1)
+    mocker.patch.object(renpy.display, "draw", SimpleNamespace(gltf_profile=None, texture_loader=loader), create=True)
+    mocker.patch.object(assimp, "render_for_texture", side_effect=lambda *a, **kw: Render(1, 1))
+
+    mesh_render = Render(64, 64)
+    mesh_render.mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    mesh_render.add_shader("renpy.texture")
+    child_render = Render(64, 64)
+    child_render.blit(mesh_render, (0, 0))
+
+    child = renpy.display.transform.Transform(renpy.display.layout.Null())
+    child._duplicatable = True
+    mocker.patch.object(renpy.display.render, "render", return_value=child_render)
+
+    scene_disp = assimp.GLTFScene(
+        child,
+        light_color=(0, 0, 0),
+        shadows=False,
+        shadow_cache=False,
+        msaa=4,
+        resting_supersample=True,
+        gtao_radius=0.0,
+    )
+    assert "_resting_depth" in scene_disp.nosave
+    assert "_resting_generation" in scene_disp.nosave
+
+    # Initial frame returns live scene with MSAA intact.
+    rv0 = scene_disp.render(64, 64, 0.0, 0.0)
+    assert rv0.properties.get("msaa") == 4
+    resting_depth = scene_disp._resting_depth
+    assert resting_depth is not None
+
+    # After settle window (>0.12s), resting output replaces live scene: no MSAA property on outer Render.
+    rv1 = scene_disp.render(64, 64, 0.2, 0.2)
+    assert "msaa" not in rv1.properties
+
+    # With GTAO enabled on a settled resting scene, GTAO reuses the unjittered _resting_depth.
+    scene_gtao = assimp.GLTFScene(
+        child,
+        light_color=(0, 0, 0),
+        shadows=False,
+        shadow_cache=False,
+        msaa=4,
+        resting_supersample=True,
+        gtao_radius=0.5,
+    )
+    scene_gtao.render(64, 64, 0.0, 0.0)
+    gtao_depth = scene_gtao._resting_depth
+    rv_gtao = scene_gtao.render(64, 64, 0.2, 0.2)
+    gtao_shaded = rv_gtao.children[0][0]
+    assert gtao_shaded.uniforms["u_gltf_scene_depth"] is gtao_depth
+
+    # Context generation change resets resting state.
+    loader.generation = 2
+    rv2 = scene_disp.render(64, 64, 0.3, 0.3)
+    assert scene_disp._resting_generation == 2
+    assert scene_disp._resting_color is None
+    assert rv2.properties.get("msaa") == 4
+
+    # Advance past settle again, then simulate mark_sweep killing _resting_color.
+    scene_disp.render(64, 64, 0.5, 0.5)
+    assert scene_disp._resting_color is not None
+    scene_disp._resting_color.killed = True
+    scene_disp.render(64, 64, 0.6, 0.6)
+    assert scene_disp._resting_color is None
+
+    # _duplicate clears resting references.
+    scene_disp.render(64, 64, 0.8, 0.8)
+    dup = scene_disp._duplicate(None)
+    assert dup._resting_input is None
+    assert dup._resting_color is None
+    assert dup._resting_depth is None
+    assert dup._resting_generation is None
+
+
+def test_gltf_dof_layered_guarded_scene_disables_far_drawable_resolution(mocker):
+    """Guarded scenes use logical pixel sizes, so layered DOF far pass must keep drawable_resolution=False."""
+    depth = Render(64, 64)
+    source = Render(64, 64)
+    source.add_uniform("u_gltf_scene_depth", depth)
+    source.add_uniform("u_gltf_depth_inverse", Matrix.identity())
+    source.add_uniform("u_gltf_depth_perspective", 1.0)
+    source.add_uniform("u_gltf_depth_scale", 1.0)
+    source.add_uniform("u_gltf_exposure", 1.0)
+    source.add_uniform("u_gltf_tone_mapping", 0.0)
+    source.add_uniform("u_gltf_output_mask", Render(64, 64))
+    source.add_uniform("u_gltf_output_region", (0, 0, 1, 1))
+
+    child = renpy.display.transform.Transform(renpy.display.layout.Null())
+    child._duplicatable = True
+    mocker.patch.object(renpy.display.render, "render", return_value=source)
+    dof = assimp.GLTFDepthOfField(child, mode="layered", max_blur=8.0)
+
+    rv = dof.render(64, 64, 0.0, 0.0)
+    far = rv.children[0][0]
+    assert far.properties["mesh_oversample"] is False
+    assert far.properties["gltf_target"]["drawable_resolution"] is False
+    dup = dof._duplicate(None)
+    assert isinstance(dup, assimp.GLTFDepthOfField) and dup is not dof
+
+
+def test_shadow_signature_accepts_rgb_base_color():
+    """Materials supplying 3-component u_color_base default alpha to 1.0 instead of raising IndexError."""
+    from renpy.gl2.gl2draw import GL2Draw
+    from renpy.gl2.gl2mesh3 import Mesh3
+    from renpy.gl2.gl2texture import Texture, TextureLoader
+
+    source = Render(8, 8)
+    source.mesh = mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    mesh.point_version = mesh.attribute_version = mesh.triangle_version = 1
+    tex = Texture((4, 4), TextureLoader(GL2Draw.__new__(GL2Draw)))
+    identity = Matrix.identity()
+    uniforms = {
+        "u_material_gltf_alphamode": 1.0,
+        "u_color_base": (0.2, 0.4, 0.6),
+        "u_tex_base_color": tex,
+    }
+    record = (source, identity, identity, identity, uniforms, {})
+    sig = gltf.shadow_signature(record, False)
+    assert sig is not None
+    assert sig[7] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("kind", "kwargs"),
+    [
+        ("point", {"range": 1e-9}),
+        ("spot", {"outer_cone_angle": 1e-6}),
+    ],
+)
+def test_gltf_light_rejects_near_zero_range_and_outer_cone(kind, kwargs):
+    """Tiny positive range or outer_cone_angle near underflow is rejected before shader/CPU division."""
+    with pytest.raises(ValueError):
+        gltf.GLTFLight(kind, **kwargs)

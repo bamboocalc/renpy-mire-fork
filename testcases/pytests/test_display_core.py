@@ -371,3 +371,19 @@ def test_new_display_reset_restarts_frame_count(resumed) -> None:
         resumed.interface.check_mobile_unlink()
 
     resumed.unlink.assert_called_once_with("_reload-1")
+
+
+def test_ignore_window_event_filters_offscreen_helper_windows(mocker) -> None:
+    """SDL window events with window=None or a foreign window are ignored while main and synthetic events pass."""
+    main_window = object()
+    other_window = object()
+    mocker.patch.object(core.pygame.display, "get_window", return_value=main_window)
+
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.WINDOWEXPOSED, window=None)) is True
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.WINDOWRESIZED, window=other_window)) is True
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.WINDOWEXPOSED, window=main_window)) is False
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.WINDOWEXPOSED)) is False
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.KEYDOWN, window=None)) is False
+
+    mocker.patch.object(core.pygame.display, "get_window", return_value=None)
+    assert core._ignore_window_event(SimpleNamespace(type=core.pygame.WINDOWEXPOSED, window=None)) is False

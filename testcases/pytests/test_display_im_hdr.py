@@ -166,3 +166,20 @@ def test_radiance_rejects_oversized_gpu_images_before_decoding(mocker):
     mocker.patch.object(renpy.display, "draw", SimpleNamespace(texture_loader=loader))
     with pytest.raises(ValueError, match="renderer's maximum texture dimensions"):
         im.load_radiance(radiance(b"\x80\x40\x20\x83" * 8), "too-wide.hdr")
+
+
+@pytest.mark.parametrize(
+    ("offset", "major", "minor"),
+    [
+        (-1, 1, 1),
+        (0, 0, 1),
+        (0, 1, 0),
+        (0, 32768, 1),
+        (0, 1, 32768),
+        (0, 8192, 8193),
+    ],
+)
+def test_radiance_decoder_rejects_bad_arguments(offset, major, minor):
+    """Direct calls to accelerator.decode_radiance validate offset and dimensions before allocating."""
+    with pytest.raises(ValueError):
+        renpy.display.accelerator.decode_radiance(b"\x80\0\0\x81", offset, major, minor, False, False, False)

@@ -156,6 +156,35 @@ input_events: set[int] = {
     pygame.CONTROLLERBUTTONUP,
 }
 
+_WINDOW_EVENT_TYPES: frozenset[int] = frozenset({
+    pygame.WINDOWSHOWN,
+    pygame.WINDOWHIDDEN,
+    pygame.WINDOWEXPOSED,
+    pygame.WINDOWMOVED,
+    pygame.WINDOWRESIZED,
+    pygame.WINDOWPIXELSIZECHANGED,
+    pygame.WINDOWMETALVIEWRESIZED,
+    pygame.WINDOWMINIMIZED,
+    pygame.WINDOWMAXIMIZED,
+    pygame.WINDOWRESTORED,
+    pygame.WINDOWMOUSEENTER,
+    pygame.WINDOWMOUSELEAVE,
+    pygame.WINDOWFOCUSGAINED,
+    pygame.WINDOWFOCUSLOST,
+    pygame.WINDOWCLOSEREQUESTED,
+    pygame.WINDOWHITTEST,
+    pygame.WINDOWDESTROYED,
+})
+
+
+def _ignore_window_event(ev, main_window=None):
+    """Return True if `ev` is a window event from an offscreen helper window rather than the main window."""
+    if ev.type not in _WINDOW_EVENT_TYPES:
+        return False
+    if main_window is None:
+        main_window = pygame.display.get_window()
+    return main_window is not None and getattr(ev, "window", main_window) is not main_window
+
 
 # The number of msec between periodic events.
 PERIODIC_INTERVAL = 50
@@ -3447,6 +3476,10 @@ class Interface:
                 elif self.text_editing and ev.type in [pygame.KEYDOWN, pygame.KEYUP]:
                     continue
 
+                main_window = pygame.display.get_window() if ev.type in _WINDOW_EVENT_TYPES else None
+                if _ignore_window_event(ev, main_window):
+                    continue
+
                 if ev.type == pygame.WINDOWEXPOSED:
                     # Needed to force the display to redraw after expose in
                     # the software renderer.
@@ -3460,6 +3493,8 @@ class Interface:
                 # Handle videoresize.
                 if ev.type == pygame.WINDOWRESIZED:
                     evs = pygame.event.get(pygame.WINDOWRESIZED)
+                    if main_window is not None:
+                        evs = [e for e in evs if not _ignore_window_event(e, main_window)]
                     ev = evs[-1] if evs else ev
                     renpy.display.log.write("Resize event: %r", ev)
 

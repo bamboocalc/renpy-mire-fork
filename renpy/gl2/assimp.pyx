@@ -1190,6 +1190,7 @@ cdef class Loader:
 
         if not self.scene:
             self.document = { }
+            # shortcut: Assimp's aiGetErrorString() is process-global; switch to C++ Assimp::Importer to isolate errors per thread.
             if error := assimp_get_error():
                 raise Exception("Error loading %s: %s" % (filename, error))
             else:
@@ -2953,8 +2954,13 @@ class GLTFScene(Displayable):
     _resting_input = None
     _resting_since = None
     _resting_color = None
+    _resting_depth = None
+    _resting_generation = None
     _resting_count = 0
-    nosave = Displayable.nosave + ["_resting_input", "_resting_since", "_resting_color", "_resting_count"]
+    nosave = Displayable.nosave + [
+        "_resting_input", "_resting_since", "_resting_color",
+        "_resting_depth", "_resting_generation", "_resting_count",
+    ]
 
     def __init__(self, child, *, light_direction=(0, -1, 1), light_color=(3, 3, 3),
                  environment=None, environment_intensity=1.0, environment_rotation=0.0, exposure=1.0,
@@ -3047,6 +3053,14 @@ class GLTFScene(Displayable):
             raise ValueError("reflection_probes must contain at most two GLTFReflectionProbe objects.")
         self.reflection_models = tuple(_environment_model(i.environment, environment_quality) for i in self.reflection_probes)
 
+    def _reset_resting(self):
+        self._resting_input = None
+        self._resting_since = None
+        self._resting_color = None
+        self._resting_depth = None
+        self._resting_generation = None
+        self._resting_count = 0
+
     def _duplicate(self, args):
         child = self.child._duplicate(args)
         if child is self.child:
@@ -3055,6 +3069,8 @@ class GLTFScene(Displayable):
         rv = self._copy(args)
         rv.child = child
         rv._duplicatable = False
+        if isinstance(rv, GLTFScene):
+            rv._reset_resting()
         return rv
 
     def _in_current_store(self):
@@ -3064,18 +3080,30 @@ class GLTFScene(Displayable):
         rv = self._copy()
         rv.child = child
         rv._duplicatable = child._duplicatable
+        if isinstance(rv, GLTFScene):
+            rv._reset_resting()
         return rv
 
-    def _resting_scene(self, source, scene, st):
-        if self._resting_input is not source or self._resting_since is None or st < self._resting_since:
+    def _resting_scene(self, source, scene, st, need_depth=False):
+        loader = getattr(renpy.display.draw, "texture_loader", None)
+        gen = loader.generation if loader is not None else 0
+        stale = (
+            self._resting_generation != gen
+            or (self._resting_color is not None and getattr(self._resting_color, "killed", False))
+            or (need_depth and (self._resting_depth is None or getattr(self._resting_depth, "killed", False)))
+        )
+        if stale or self._resting_input is not source or self._resting_since is None or st < self._resting_since:
             self._resting_input = source
             self._resting_since = st
             self._resting_color = None
+            self._resting_depth = scene
+            self._resting_generation = gen
             self._resting_count = 0
             renpy.display.render.redraw(self, 0.12)
             return scene
         remaining = 0.12 - (st - self._resting_since)
         if remaining > 0.0001:
+            self._resting_depth = scene
             renpy.display.render.redraw(self, remaining)
             return scene
         if self._resting_count < 4:
@@ -3084,8 +3112,7 @@ class GLTFScene(Displayable):
             halton = ((0.5, 1 / 3), (0.25, 2 / 3), (0.75, 1 / 9), (0.125, 4 / 9))
             x, y = halton[self._resting_count]
             sample = Render(*size)
-            sample.add_property("gltf_target", {
-                "hdr": True, "depth_texture": True, "gltf_depth_required": True, "mipmap": False})
+            sample.add_property("gltf_target", {"hdr": True, "mipmap": False})
             sample.add_shader("renpy.gltf.sample_jitter")
             sample.add_uniform("u_gltf_jitter_px", (x - 0.40625, y - 7 / 18))
             sample.blit(scene, (0, 0), focus=False)
@@ -3259,11 +3286,6 @@ class GLTFScene(Displayable):
             scene = renpy.gl2.gltf.peeled_scene(scene, meshes, self.transparency_layers, refractive)
 
         color = scene
-        if self.resting_supersample and not (refractive or coverage is not None or self.transparency_layers):
-            color = self._resting_scene(source, scene, st)
-        elif self._resting_input is not None:
-            self._resting_input = self._resting_since = self._resting_color = None
-            self._resting_count = 0
         gtao = self.gtao_radius > 0 and not (refractive or coverage is not None or self.transparency_layers)
         if self.depth_output or gtao:
             projection = meshes[0][3] if meshes else Matrix.texture_projection(width, height)
@@ -3271,12 +3293,18 @@ class GLTFScene(Displayable):
                 if self.depth_output:
                     raise ValueError("GLTFScene depth output requires one shared camera projection.")
                 gtao = False
+        if self.resting_supersample and not (refractive or coverage is not None or self.transparency_layers):
+            color = self._resting_scene(source, scene, st, need_depth=self.depth_output or gtao)
+        elif self._resting_input is not None:
+            self._reset_resting()
         if self.depth_output or gtao:
-            scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
-                "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
-                "drawable_resolution": coverage is None})
+            depth_source = self._resting_depth if (color is not scene and self._resting_depth is not None) else scene
+            if depth_source is scene:
+                scene.add_property("gltf_target", {"hdr": True, "depth_texture": True,
+                    "gltf_depth_required": True, "mipmap": self.mipmap, "msaa": scene_msaa,
+                    "drawable_resolution": coverage is None})
             depth_uniforms = {
-                "u_gltf_scene_depth": scene,
+                "u_gltf_scene_depth": depth_source,
                 "u_gltf_depth_inverse": projection.inverse(),
                 "u_gltf_depth_perspective": float(abs(projection.wdz) > 0.000001),
                 "u_gltf_depth_scale": self.meters_per_unit,
@@ -3299,7 +3327,7 @@ class GLTFScene(Displayable):
         rv.add_uniform("u_gltf_tone_mapping", float(_GLTF_TONE_MAPPERS.index(self.tone_mapping)))
         rv.add_property("hdr", True)
         rv.add_property("mipmap", self.mipmap)
-        if scene_msaa:
+        if scene_msaa and color is scene:
             rv.add_property("msaa", scene_msaa)
         if self.mipmap:
             rv.add_property("texture_scaling_tex0", (renpy.uguu.GL_LINEAR, renpy.uguu.GL_LINEAR_MIPMAP_LINEAR))
@@ -3441,6 +3469,7 @@ class GLTFDepthOfField(Displayable):
         color = uniforms.get("u_gltf_scene_color", scene)
         depth_uniforms = ("u_gltf_scene_depth", "u_gltf_depth_inverse", "u_gltf_depth_perspective", "u_gltf_depth_scale")
         focus = (self.focus_distance, self.focus_range, self.max_blur)
+        guarded = "u_gltf_output_mask" in uniforms
         if self.mode.startswith("layered") and self.max_blur > 0:
             far = Render(*color.get_size())
             far.blit(color, (0, 0), focus=False)
@@ -3451,7 +3480,8 @@ class GLTFDepthOfField(Displayable):
                 far.add_uniform(name, uniforms[name])
             far.add_uniform("u_gltf_dof_focus", focus)
             far.add_uniform("u_gltf_dof_brush", float(self.mode == "layered_painterly"))
-            far.add_property("gltf_target", {"hdr": True, "mipmap": False})
+            far.add_property("mesh_oversample", False)
+            far.add_property("gltf_target", {"hdr": True, "mipmap": False, "drawable_resolution": not guarded})
             far.add_property("texture_wrap_gltf_scene_depth", (renpy.uguu.GL_CLAMP_TO_EDGE, renpy.uguu.GL_CLAMP_TO_EDGE))
             far.add_property("texture_scaling_gltf_scene_depth", (renpy.uguu.GL_NEAREST, renpy.uguu.GL_NEAREST))
             rv.blit(far, (0, 0), focus=False)
@@ -3468,7 +3498,7 @@ class GLTFDepthOfField(Displayable):
         if source.properties is not None and "mesh_oversample" in source.properties:
             rv.add_property("mesh_oversample", source.properties["mesh_oversample"])
         rv.add_shader("renpy.gltf.scene_depth")
-        if "u_gltf_output_mask" in source.uniforms:
+        if guarded:
             rv.add_shader("renpy.gltf.guard")
             rv.add_uniform("u_gltf_output_mask", source.uniforms["u_gltf_output_mask"])
             rv.add_uniform("u_gltf_output_region", source.uniforms["u_gltf_output_region"])

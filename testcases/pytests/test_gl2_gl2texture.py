@@ -293,3 +293,40 @@ def test_freed_render_target_waits_for_pool(loader):
     loader.new_context()
 
     assert loader.rtt_free_list == []
+
+
+def test_texture_loader_quit_clears_rtt_pool_state(loader):
+    """quit() resets RTT pool tracking alongside free lists and allocated size."""
+    tex = make_loaded_texture(loader, 7)
+    del tex
+    loader.allocated.clear()  # Keep allocated empty so quit() skips GL calls without a context.
+    loader.rtt_pool[(16, 16, 0)] = [(1, 16 * 16 * 4, 1)]
+    loader.rtt_free_list.append((2, (8, 8, 0), 8 * 8 * 4))
+
+    loader.quit()
+
+    assert loader.rtt_pool == {}
+    assert loader.rtt_free_list == []
+    assert loader.rtt_pool_bytes == 0
+    assert loader.get_texture_size() == (0, 0)
+
+
+def test_cleanup_expire_pool_and_ready_one_texture(loader):
+    """expire_pool=False keeps cleanup_count unchanged; ready_one_texture passes expire_pool=False."""
+    loader.cleanup(expire_pool=False)
+    assert loader.cleanup_count == 0
+
+    loader.cleanup()
+    assert loader.cleanup_count == 1
+
+    calls = []
+
+    class _RecordingLoader(TextureLoader):
+        def cleanup(self, limit=0, flush=False, expire_pool=True):
+            calls.append((limit, flush, expire_pool))
+
+    rec_loader = _RecordingLoader(GL2Draw.__new__(GL2Draw))
+    tex = make_loaded_texture(rec_loader, 9)
+    del tex
+    assert rec_loader.ready_one_texture() is False
+    assert calls == [(renpy.config.texture_free_chunk_size, False, False)]

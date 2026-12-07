@@ -72,3 +72,44 @@ def test_freeze_old_caches_old_widget_and_drops_from_saves(cls, mocker):
     assert old_d.calls == 2
     t.per_interact()
     assert t._frozen_old is None
+
+
+@pytest.mark.parametrize("cls", [Dissolve, ImageDissolve])
+def test_freeze_old_invalidates_on_size_generation_and_killed(cls, mocker):
+    """Frozen old render is invalidated on size changes, context generation bumps, or killed renders."""
+    loader = SimpleNamespace(generation=1)
+    mocker.patch.object(renpy.display, "draw", SimpleNamespace(texture_loader=loader), create=True)
+    mocker.patch.object(renpy.display.render, "models", True)
+    mocker.patch.object(renpy.display.transition, "render", side_effect=lambda d, w, h, st, at: d.render(w, h, st, at))
+
+    old_d = _CountingDisplayable()
+    new_d = _CountingDisplayable()
+    if cls is Dissolve:
+        t = Dissolve(1.0, old_widget=old_d, new_widget=new_d, freeze_old=True)
+    else:
+        mask = _CountingDisplayable()
+        t = ImageDissolve(mask, 1.0, old_widget=old_d, new_widget=new_d, freeze_old=True)
+        t.image = mask
+    t.style = SimpleNamespace(mipmap=False)
+    assert "_frozen_key" in t.nosave
+
+    t.render(100, 100, 0.2, 0.2)
+    t.render(100, 100, 0.3, 0.3)
+    assert old_d.calls == 1
+
+    # Target size change forces re-render of old_widget.
+    t.render(200, 100, 0.4, 0.4)
+    assert old_d.calls == 2
+
+    # Texture loader generation change forces re-render.
+    loader.generation = 2
+    t.render(200, 100, 0.5, 0.5)
+    assert old_d.calls == 3
+
+    # A killed frozen Render forces re-render.
+    t._frozen_old.killed = True
+    t.render(200, 100, 0.6, 0.6)
+    assert old_d.calls == 4
+
+    restored = pickle.loads(pickle.dumps(t))
+    assert restored._frozen_key is None

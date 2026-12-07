@@ -262,10 +262,13 @@ cdef class GltfProfiler:
 
     def close(self):
         cdef GLuint queries[2]
-        self.end()
-        for category, first, last in self.pending:
-            queries[0], queries[1] = first, last
-            self.delete(2, queries)
+        if SDL_GL_GetCurrentContext() != NULL:
+            self.end()
+            for category, first, last in self.pending:
+                queries[0], queries[1] = first, last
+                self.delete(2, queries)
+        else:
+            self.category = None
         self.pending.clear()
 
 
@@ -2543,6 +2546,7 @@ cdef class GL2DrawingContext:
             and self.properties.get("multisampled", False)
             and gl2draw.info["renderer"] == "gl2"
             and self.uniforms.get("u_material_gltf_alphamode") == 1.0
+            and "renpy.alpha" not in shaders
             and ("renpy.gltf.pbr" in shaders or "renpy.gltf.unlit" in shaders))
         if alpha_to_coverage:
             shaders = shaders + ("renpy.gltf.alpha_to_coverage",)

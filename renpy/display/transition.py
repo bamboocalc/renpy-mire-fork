@@ -32,6 +32,12 @@ import renpy
 from renpy.display.render import render
 
 
+def _frozen_cache_key(width, height):
+    draw = getattr(renpy.display, "draw", None)
+    loader = getattr(draw, "texture_loader", None)
+    return (width, height, getattr(loader, "generation", 0))
+
+
 class Transition(renpy.display.displayable.Displayable):
     """
     This is the base class of most transitions. It takes care of event
@@ -40,6 +46,22 @@ class Transition(renpy.display.displayable.Displayable):
 
     new_widget = None  # type:renpy.display.displayable.Displayable|None
     old_widget = None  # type:renpy.display.displayable.Displayable|None
+    _frozen_old = None
+    _frozen_sub = None
+    _frozen_key = None
+
+    def _clear_frozen(self):
+        self._frozen_old = None
+        self._frozen_sub = None
+        self._frozen_key = None
+
+    def _get_frozen_old(self, width, height, st, at):
+        key = _frozen_cache_key(width, height)
+        if self._frozen_old is None or getattr(self._frozen_old, "killed", False) or self._frozen_key != key:
+            self._frozen_old = render(self.old_widget, width, height, st, at)
+            self._frozen_sub = None
+            self._frozen_key = key
+        return self._frozen_old
 
     def __init__(self, delay, **properties):
         super(Transition, self).__init__(**properties)
@@ -369,7 +391,8 @@ class Dissolve(Transition):
     freeze_old = False
     _frozen_old = None
     _frozen_sub = None
-    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub"]
+    _frozen_key = None
+    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub", "_frozen_key"]
 
     def __init__(self, time, old_widget=None, new_widget=None, alpha=False, time_warp=None, freeze_old=False, **properties):
         super(Dissolve, self).__init__(time, **properties)
@@ -381,13 +404,11 @@ class Dissolve(Transition):
         self.alpha = alpha
         self.time_warp = time_warp
         self.freeze_old = freeze_old
-        self._frozen_old = None
-        self._frozen_sub = None
+        self._clear_frozen()
 
     def per_interact(self):
         super(Dissolve, self).per_interact()
-        self._frozen_old = None
-        self._frozen_sub = None
+        self._clear_frozen()
 
     def predict_shaders(self, shaders):
         return _predict_mesh_shaders(self, shaders, "renpy.dissolve")
@@ -398,8 +419,7 @@ class Dissolve(Transition):
 
         if st >= self.time:
             self.events = True
-            self._frozen_old = None
-            self._frozen_sub = None
+            self._clear_frozen()
             return render(self.new_widget, width, height, st, at)
 
         complete = min(1.0, st / self.time)
@@ -408,9 +428,7 @@ class Dissolve(Transition):
             complete = self.time_warp(complete)
 
         if self.freeze_old:
-            if self._frozen_old is None:
-                self._frozen_old = render(self.old_widget, width, height, st, at)
-            bottom = self._frozen_old
+            bottom = self._get_frozen_old(width, height, st, at)
         else:
             bottom = render(self.old_widget, width, height, st, at)
         top = render(self.new_widget, width, height, st, at)
@@ -434,7 +452,12 @@ class Dissolve(Transition):
             if top.get_size() != target:
                 top = top.subsurface((0, 0, width, height))
             if bottom.get_size() != target:
-                if self.freeze_old and self._frozen_sub is not None and self._frozen_sub[0] == target:
+                if (
+                    self.freeze_old
+                    and self._frozen_sub is not None
+                    and self._frozen_sub[0] == target
+                    and not getattr(self._frozen_sub[1], "killed", False)
+                ):
                     bottom = self._frozen_sub[1]
                 else:
                     bottom = bottom.subsurface((0, 0, width, height))
@@ -511,7 +534,8 @@ class ImageDissolve(Transition):
     freeze_old = False
     _frozen_old = None
     _frozen_sub = None
-    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub"]
+    _frozen_key = None
+    nosave = Transition.nosave + ["_frozen_old", "_frozen_sub", "_frozen_key"]
 
     def __init__(
         self,
@@ -539,8 +563,7 @@ class ImageDissolve(Transition):
         self.alpha = alpha
         self.time_warp = time_warp
         self.freeze_old = freeze_old
-        self._frozen_old = None
-        self._frozen_sub = None
+        self._clear_frozen()
 
         if renpy.display.render.models:
             if not reverse:
@@ -610,8 +633,7 @@ class ImageDissolve(Transition):
 
     def per_interact(self):
         super(ImageDissolve, self).per_interact()
-        self._frozen_old = None
-        self._frozen_sub = None
+        self._clear_frozen()
 
     def render(self, width, height, st, at):
         if renpy.game.less_updates or renpy.display.less_imagedissolve:
@@ -619,15 +641,12 @@ class ImageDissolve(Transition):
 
         if st >= self.delay:
             self.events = True
-            self._frozen_old = None
-            self._frozen_sub = None
+            self._clear_frozen()
             return render(self.new_widget, width, height, st, at)
 
         image = render(self.image, width, height, st, at)
         if self.freeze_old:
-            if self._frozen_old is None:
-                self._frozen_old = render(self.old_widget, width, height, st, at)
-            bottom = self._frozen_old
+            bottom = self._get_frozen_old(width, height, st, at)
         else:
             bottom = render(self.old_widget, width, height, st, at)
         top = render(self.new_widget, width, height, st, at)
@@ -659,7 +678,12 @@ class ImageDissolve(Transition):
             if top.get_size() != target:
                 top = top.subsurface((0, 0, width, height))
             if bottom.get_size() != target:
-                if self.freeze_old and self._frozen_sub is not None and self._frozen_sub[0] == target:
+                if (
+                    self.freeze_old
+                    and self._frozen_sub is not None
+                    and self._frozen_sub[0] == target
+                    and not getattr(self._frozen_sub[1], "killed", False)
+                ):
                     bottom = self._frozen_sub[1]
                 else:
                     bottom = bottom.subsurface((0, 0, width, height))

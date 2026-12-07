@@ -269,6 +269,7 @@ name_blacklist = {
     "renpy.gl2.assimp._thread_loader",
     "renpy.gl2.assimp.loader_lock",
     "renpy.gl2.assimp.loading",
+    "renpy.gl2.assimp.cache_generation",
     "renpy.gl2.assimp.cache_lock",
     "renpy.gl2.assimp._late_rendered",
     "renpy.gl2.assimp.__pyx_unpickle_Enum",  # Cython's generated memoryview helper has no reload state.

@@ -163,12 +163,14 @@ cdef class _SurfaceUploadWorker:
     cdef SDL_GLContext context
     cdef object executor
     cdef bint bound
+    cdef public bint context_failed
 
     def __init__(self):
         cdef SDL_Window *current_window = SDL_GL_GetCurrentWindow()
         cdef SDL_GLContext current_context = SDL_GL_GetCurrentContext()
         cdef int shared = 0
         self.bound = False
+        self.context_failed = False
         if current_window == NULL or current_context == NULL:
             return
 
@@ -190,6 +192,9 @@ cdef class _SurfaceUploadWorker:
         else:
             self.close()
 
+    def __dealloc__(self):
+        self.close()
+
     def submit(self, texture):
         if self.executor is not None:
             future = self.executor.submit(self.run, texture)
@@ -202,6 +207,7 @@ cdef class _SurfaceUploadWorker:
     def run(self, texture):
         if not self.bound:
             if not SDL_GL_MakeCurrent(self.window, self.context):
+                self.context_failed = True
                 return False
             self.bound = True
         try:
@@ -493,6 +499,11 @@ cdef class TextureLoader:
         self.allocated = set()
         self.free_list = []
         self.recyclable_rtts = {}
+        self.rtt_pool = { }
+        self.rtt_free_list = [ ]
+        self.rtt_pool_bytes = 0
+        self.rtt_flush_pending = False
+        self.total_texture_size = 0
         self.pending_free_bytes = 0
 
     def get_texture_size(self):
@@ -651,7 +662,7 @@ cdef class TextureLoader:
         return rv
 
 
-    def cleanup(self, limit=0, flush=False):
+    def cleanup(self, limit=0, flush=False, expire_pool=True):
         """
         This is called once per frame, to free textures that are no longer used.
 
@@ -662,7 +673,9 @@ cdef class TextureLoader:
         Freed render-to-texture textures go into rtt_pool, to be drawn into
         again by later frames, while the pool has room. Pooled textures that
         haven't been reused for RTT_POOL_FRAMES cleanups are deleted, as is the
-        whole pool if `flush` is true.
+        whole pool if `flush` is true. When `expire_pool` is false (such as
+        idle chunked cleanup), pooled textures are kept until the next frame
+        cleanup.
 
         With no OpenGL context current, the deletions couldn't take effect, so
         the textures stay queued: they're deleted once the context is current
@@ -677,27 +690,28 @@ cdef class TextureLoader:
         flush = flush or self.rtt_flush_pending
         self.rtt_flush_pending = False
 
-        self.cleanup_count += 1
+        if expire_pool or flush:
+            self.cleanup_count += 1
 
-        # Expire pooled textures that weren't reused.
-        for key in list(self.rtt_pool):
-            entries = self.rtt_pool[key]
-            kept = [ ]
+            # Expire pooled textures that weren't reused.
+            for key in list(self.rtt_pool):
+                entries = self.rtt_pool[key]
+                kept = [ ]
 
-            for entry in entries:
-                number, size, pooled = entry
+                for entry in entries:
+                    number, size, pooled = entry
 
-                if flush or self.cleanup_count - pooled >= RTT_POOL_FRAMES:
-                    self.delete_texture(number)
-                    self.rtt_pool_bytes -= rtt_storage_bytes(key)
-                    self.total_texture_size -= size
+                    if flush or self.cleanup_count - pooled >= RTT_POOL_FRAMES:
+                        self.delete_texture(number)
+                        self.rtt_pool_bytes -= rtt_storage_bytes(key)
+                        self.total_texture_size -= size
+                    else:
+                        kept.append(entry)
+
+                if kept:
+                    self.rtt_pool[key] = kept
                 else:
-                    kept.append(entry)
-
-            if kept:
-                self.rtt_pool[key] = kept
-            else:
-                del self.rtt_pool[key]
+                    del self.rtt_pool[key]
 
         if flush:
             limit = 0
@@ -815,7 +829,7 @@ cdef class TextureLoader:
         cdef GLTexture tex = self.texture_load_queue.pop_next()
         if tex is None:
             if self.free_list or self.recyclable_rtts:
-                self.cleanup(renpy.config.texture_free_chunk_size)
+                self.cleanup(renpy.config.texture_free_chunk_size, expire_pool=False)
             return False
 
         cdef Py_ssize_t pixels = <Py_ssize_t> tex.width * <Py_ssize_t> tex.height
@@ -895,7 +909,8 @@ cdef class TextureLoader:
             if worker_number != 0 and has_ctx:
                 texnums[0] = worker_number
                 glDeleteTextures(1, texnums)
-            self.upload_unavailable = True
+            if self.upload_worker is None or getattr(self.upload_worker, "context_failed", False):
+                self.upload_unavailable = True
             if not texture.loaded:
                 self.texture_load_queue.add(texture)
 
@@ -1572,7 +1587,7 @@ cdef class GLTexture(GL2Model):
                     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
                 glDeleteTextures(1, &premultiplied)
                 self.loader.total_texture_size -= self.properties.get("allocated_size", 0)
-                draw.change_fbo(previous_fbo)
+            draw.change_fbo(previous_fbo)
 
     def load_gltexture_premultiplied(GLTexture self, partial=False, worker=False, premultiply_cpu=False):
         """
@@ -1580,7 +1595,7 @@ cdef class GLTexture(GL2Model):
         and the texture is ready to use.
         """
 
-        cdef GLuint premultiplied
+        cdef GLuint premultiplied = 0
         cdef Program program
         cdef SDL_Surface *s
         cdef GLuint pixel_buffer
@@ -1672,6 +1687,12 @@ cdef class GLTexture(GL2Model):
                 self.worker_sync = sync
                 self.worker_number = premultiplied
             finally:
+                if self.worker_number == 0:
+                    if sync != NULL and self.loader.delete_sync != NULL:
+                        self.loader.delete_sync(sync)
+                        sync = NULL
+                    if premultiplied != 0:
+                        glDeleteTextures(1, &premultiplied)
                 if premul_buf != NULL:
                     free(premul_buf)
             return
@@ -1688,7 +1709,7 @@ cdef class GLTexture(GL2Model):
 
             while self.upload_y < self.height:
                 rows = self.height - self.upload_y
-                if chunk_size:
+                if chunk_size and s.pitch > 0:
                     rows = min(rows, max(1, chunk_size // s.pitch))
                 pixels = <unsigned char *>s.pixels + self.upload_y * s.pitch
                 glActiveTexture(GL_TEXTURE0)
@@ -1976,8 +1997,13 @@ cdef class GLTexture(GL2Model):
         # Its storage no longer matches its pool key, so delete it when it's freed.
         self.rtt_pool_key = None
 
+        if self.loader.draw is not None and self.loader.draw.state_cache is not None:
+            self.loader.draw.state_cache.bind_texture(GL_TEXTURE0, self.number, GL_TEXTURE_2D)
+        else:
+            glActiveTexture(GL_TEXTURE0)
+
         # This leaves the texture selected.
-        self.mipmap_texture(self.number, self.width, self.height, self.properties)
+        self.mipmap_texture(self.number, self.texture_width, self.texture_height, self.properties)
 
         self.min_filter = GL_LINEAR_MIPMAP_NEAREST
         self.default_min_filter = self.min_filter

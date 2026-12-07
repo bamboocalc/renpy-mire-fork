@@ -868,3 +868,17 @@ def test_cache_quit_shuts_down_decode_pool_and_emscripten_ready(mocker, cache):
     mocker.patch.object(renpy, "emscripten", True)
     cache.in_preload_pass = False
     assert cache.texture_ready(im.Null((31, 32, 33, 255))) is True
+
+
+def test_get_textures_without_decode_pool_loads_all_missing(mocker, cache):
+    """When preload_threads == 0 (no decode pool), get_textures still decodes every missing image."""
+    mocker.patch.object(cache, "get_decode_pool", return_value=None)
+    ready = mocker.patch.object(cache, "_ready_texture")
+    first = im.Null((1, 1, 1, 255), width=8, height=8)
+    second = im.Null((2, 2, 2, 255), width=12, height=12)
+
+    cache.get_textures([first, second])
+
+    assert first in cache.cache and cache.cache[first].texture is not None
+    assert second in cache.cache and cache.cache[second].texture is not None
+    assert ready.call_count == 2
