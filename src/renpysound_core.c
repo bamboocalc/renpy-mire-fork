@@ -470,6 +470,19 @@ void RPS_set_channel_count(int count) {
     channel_count = count;
 }
 
+
+/* The limiter keeps the combined output of every channel at or below -0.5 dBFS. */
+
+#define LIMITER_CEILING 0.94406087f
+#define LIMITER_HOLD_SECONDS 0.03
+#define LIMITER_RELEASE_SECONDS 0.15
+
+/* The peak level being limited, frames left before it releases, the hold length, and the per-frame release. */
+static float limiter_level = 0.0;
+static int limiter_hold = 0;
+static int limiter_hold_frames = 0;
+static float limiter_release = 0.0;
+
 static void callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
 
     if (additional_amount <= 0) {
@@ -657,29 +670,41 @@ static void callback(void *userdata, SDL_AudioStream *stream, int additional_amo
         }
     }
 
-    // Actually output the sound.
+    // Actually output the sound, limited so that output below the ceiling is unchanged and nothing is delayed.
+    // shortcut: no lookahead, so the first half-cycle of a sudden over is flattened; add lookahead if that is audible.
     for (int i = 0; i < length; i++) {
         float left = mix_buffer[i * 2];
         float right = mix_buffer[i * 2 + 1];
 
-        if (left > 1.0) {
-            left = 1.0;
+        // An unstable filter's inf would otherwise hold the limiter at zero gain for good.
+        if (!isfinite(left)) {
+            left = 0.0;
         }
 
-        if (left < -1.0) {
-            left = -1.0;
+        if (!isfinite(right)) {
+            right = 0.0;
         }
 
-        if (right > 1.0) {
-            right = 1.0;
+        float peak = fmaxf(fabsf(left), fabsf(right));
+
+        if (peak >= limiter_level) {
+            limiter_level = peak;
+            limiter_hold = limiter_hold_frames;
+        } else if (limiter_hold > 0) {
+            limiter_hold--;
+        } else {
+            limiter_level = fmaxf(peak, limiter_level * limiter_release);
         }
 
-        if (right < -1.0) {
-            right = -1.0;
+        if (limiter_level > LIMITER_CEILING) {
+            float gain = LIMITER_CEILING / limiter_level;
+            left *= gain;
+            right *= gain;
         }
 
-        mix_buffer[i * 2] = left;
-        mix_buffer[i * 2 + 1] = right;
+        // Rounding in the gain can land a hair over the ceiling.
+        mix_buffer[i * 2] = fminf(fmaxf(left, -LIMITER_CEILING), LIMITER_CEILING);
+        mix_buffer[i * 2 + 1] = fminf(fmaxf(right, -LIMITER_CEILING), LIMITER_CEILING);
     }
 
     SDL_PutAudioStreamData(stream, mix_buffer, length * bytes_per_frame);
@@ -1570,6 +1595,11 @@ void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int
 
     audio_spec.freq = freq;
     audio_spec.format = SDL_AUDIO_F32;
+
+    limiter_level = 0.0;
+    limiter_hold = 0;
+    limiter_hold_frames = (int) (LIMITER_HOLD_SECONDS * freq);
+    limiter_release = expf(-1.0 / (LIMITER_RELEASE_SECONDS * freq));
     audio_spec.channels = stereo;
     // callback and userdata are passed to SDL_OpenAudioDeviceStream
 

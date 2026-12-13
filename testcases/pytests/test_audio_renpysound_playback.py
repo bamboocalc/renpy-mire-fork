@@ -22,7 +22,7 @@
 
 """
 Tests for renpysound's playback: sample-aligned start and end positions, rounding to whole samples, natural clip
-durations, seeking after a clip has played to its end, and reading video frames.
+durations, the limit on the combined output, seeking after a clip has played to its end, and reading video frames.
 """
 
 import faulthandler
@@ -97,6 +97,33 @@ def test_natural_duration_rounds_to_whole_samples(audio, samples):
     renpysound.periodic()
     assert_gapless(audio.read(samples))
     assert audio.read(1) == [0.0]
+
+
+# -----------------------------------------------------------------------------
+# Combined output
+# -----------------------------------------------------------------------------
+
+
+def test_combined_channels_limited_to_ceiling(audio, request):
+    """
+    Two loud channels whose sum passes full scale come out at -0.5 dBFS, rather than clipped at 1.0.
+
+    Each constant clip mixes to about 0.69 at center pan, so together they reach about 1.38. The second channel is
+    stopped by a finalizer, which runs before the audio fixture quits the mixer.
+    """
+
+    renpysound.play(0, wav(value=32000), "first.wav", synchro_start=True, end=-1)
+    renpysound.play(1, wav(value=32000), "second.wav", synchro_start=True, end=-1)
+    request.addfinalizer(lambda: renpysound.stop(1))
+    deadline = time.monotonic() + 5
+    event = threading.Event()
+    while True:
+        renpysound.periodic()
+        if not audio.channel.playing_synchro_start:
+            break
+        assert time.monotonic() < deadline, "Synchronized channels did not become ready."
+        event.wait(0.001)
+    assert audio.read(2400) == pytest.approx([10 ** (-0.5 / 20)] * 2400, rel=1e-6)
 
 
 # -----------------------------------------------------------------------------

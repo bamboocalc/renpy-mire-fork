@@ -16,6 +16,9 @@ environment lighting, mask alpha-to-coverage, and resting-frame supersampling.
 ``GLTFScene(gtao_radius=...)`` adds half-resolution contact occlusion.
 ``GLTFDepthOfField`` adds layered foreground/background blur modes.
 
+The audio mixer limits the combined output of all channels to -0.5 dBFS, rather than clipping it at full scale.
+Output below that level is unchanged and not delayed.
+
 .. _renpy-8.6.3:
 
 8.6.3
