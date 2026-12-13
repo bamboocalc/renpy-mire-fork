@@ -120,6 +120,9 @@ texture_upload_use_pbo = False
 # Should a RawTexture of an image file use a .ktx2 file of the same name the GPU can use?
 compressed_textures = False
 
+# Use a smaller existing mip level as the base of compressed textures.
+compressed_texture_max_size = None
+
 # The number of threads to use for parallel image decoding during preloading.
 # Set to 0 for automatic (based on CPU count, capped as below and always leaving
 # at least 2 free) or 1 to disable parallel decoding.
@@ -1210,6 +1213,9 @@ log_gl_shaders = False
 
 # Should GL shader program binaries be cached?
 gl_program_cache = False
+
+# Optional cap on the driver's anisotropic texture filtering level.
+gl_max_anisotropy = None
 
 # The GLSL dialect shader parts are written in when they don't pass glsl to
 # renpy.register_shader. 300 selects GLSL ES 3.00 and 100 selects GLSL ES

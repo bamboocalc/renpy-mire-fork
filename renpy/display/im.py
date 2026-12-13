@@ -24,7 +24,7 @@
 # cropping and scaling).
 
 
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 import math
 import struct
@@ -1461,6 +1461,7 @@ class CompressedImage:
         # The Vulkan format number of the blocks.
         self.vk_format = vk_format
 
+        self.logical_size = (width, height)
         self.width = width
         self.height = height
 
@@ -1472,7 +1473,7 @@ class CompressedImage:
         self.compressed_size = sum(length for _offset, length in levels)
 
     def get_size(self) -> tuple[int, int]:
-        return (self.width, self.height)
+        return self.logical_size
 
 
 class HDRImage(CompressedImage):
@@ -1545,10 +1546,55 @@ def load_radiance(data: bytes, filename: str) -> HDRImage:
     return HDRImage(pixels, width, height)
 
 
-def load_ktx2(data: bytes, filename: str) -> CompressedImage:
+def _ktx2_zstd_decoder():
+    # The Linux SDK's embedded Python cannot always load extension wheels.
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            decompress = ctypes.CDLL("libzstd.so.1").ZSTD_decompress
+        except (ImportError, OSError, AttributeError):
+            pass
+        else:
+            decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+            decompress.restype = ctypes.c_size_t
+
+            def decode_native(frame, expected):
+                output = ctypes.create_string_buffer(expected)
+                if decompress(output, expected, frame, len(frame)) != expected:
+                    raise ValueError("Invalid Zstandard frame size or data.")
+                return output.raw
+
+            return decode_native
+
+    import zstandard
+
+    decoder = zstandard.ZstdDecompressor()
+
+    def decode(frame, expected):
+        if zstandard.frame_content_size(frame) not in (-1, expected):
+            raise ValueError("Invalid Zstandard frame size.")
+        return decoder.decompress(frame, max_output_size=expected, allow_extra_data=False)
+
+    return decode
+
+
+def load_ktx2(data: bytes | BinaryIO, filename: str, max_size: int | None = None) -> CompressedImage:
     """
-    Parses a 2D KTX2 file with one face, no array layers, and no supercompression.
+    Parses a 2D KTX2 file, inflating only the BC1 or BC7 levels the GPU will use.
     """
+
+    stream = None
+    if not isinstance(data, bytes):
+        if max_size is not None and getattr(data, "seekable", lambda: False)():
+            stream = data
+            size = stream.seek(0, io.SEEK_END)
+            stream.seek(0)
+            data = stream.read(80)
+        else:
+            data = data.read()
+    if stream is None:
+        size = len(data)
 
     if data[:12] != KTX2_IDENTIFIER:
         raise Exception(f"{filename!r} is not a KTX2 file.")
@@ -1560,26 +1606,83 @@ def load_ktx2(data: bytes, filename: str) -> CompressedImage:
     vk_format, _type_size, width, height, depth, layers, faces, level_count, scheme = header
     dfd_offset, dfd_length = struct.unpack_from("<2I", data, 48)
 
-    if depth or layers or faces != 1 or scheme or not width or not height:
-        raise Exception(f"{filename!r} must be a 2D KTX2 texture with one face, no layers, and no supercompression.")
+    if depth or layers or faces != 1 or not width or not height:
+        raise Exception(f"{filename!r} must be a 2D KTX2 texture with one face and no layers.")
 
-    if 80 + 24 * max(level_count, 1) > len(data) or dfd_offset + dfd_length > len(data):
+    if scheme not in (0, 2) or (scheme == 2 and vk_format not in (131, 145, 146)):
+        raise ValueError(f"{filename!r} uses unsupported KTX2 supercompression.")
+
+    index_size = 24 * max(level_count, 1)
+    if 80 + index_size > size or dfd_offset + dfd_length > size:
         raise Exception(f"{filename!r} is truncated.")
 
+    if level_count > max(width, height).bit_length():
+        raise ValueError(f"{filename!r} has too many mipmap levels.")
+
+    if stream is not None:
+        data += stream.read(index_size)
+        if len(data) != 80 + index_size:
+            raise ValueError(f"{filename!r} has a truncated level index.")
+
+    first = 0
+    if max_size is not None:
+        if type(max_size) is not int or max_size < 1:
+            raise ValueError("compressed_texture_max_size must be a positive integer or None.")
+        while first + 1 < level_count and (max(width, height) >> first) > max_size:
+            first += 1
+
+    if scheme == 2:
+        decode = _ktx2_zstd_decoder()
+
     levels = []
+    blocks = bytearray()
 
     for i in range(max(level_count, 1)):
-        offset, length, _uncompressed = struct.unpack_from("<3Q", data, 80 + 24 * i)
+        offset, length, uncompressed = struct.unpack_from("<3Q", data, 80 + 24 * i)
 
-        if offset + length > len(data):
+        if offset + length > size:
             raise Exception(f"{filename!r} is truncated.")
 
+        if i < first:
+            continue
+
+        if vk_format in (131, 145, 146):
+            w, h = max(1, width >> i), max(1, height >> i)
+            expected = ((w + 3) // 4) * ((h + 3) // 4) * (8 if vk_format == 131 else 16)
+            if uncompressed != expected or (not scheme and length != expected) or expected > 256 * 1024**2:
+                raise ValueError(f"{filename!r} has an invalid compressed level size.")
+
+        if stream is not None:
+            stream.seek(offset)
+            block = stream.read(length)
+            if len(block) != length:
+                raise ValueError(f"{filename!r} has a truncated mipmap level.")
+        elif scheme or first:
+            block = data[offset : offset + length]
+        else:
+            levels.append((offset, length))
+            continue
+
+        if scheme == 2:
+            block = decode(block, expected)
+            if len(block) != expected:
+                raise ValueError(f"{filename!r} has a truncated compressed level.")
+
+        offset, length = len(blocks), len(block)
+        blocks.extend(block)
         levels.append((offset, length))
 
     # The flags byte of the basic data format descriptor, where bit 0 marks premultiplied alpha.
-    flags = data[dfd_offset + 15] if dfd_length >= 16 else 0
+    if stream is not None and dfd_length >= 16:
+        stream.seek(dfd_offset + 15)
+        flags = stream.read(1)[0]
+    else:
+        flags = data[dfd_offset + 15] if dfd_length >= 16 else 0
 
-    return CompressedImage(data, vk_format, width, height, levels, bool(flags & 1))
+    payload = bytes(blocks) if stream is not None or first or scheme else data
+    rv = CompressedImage(payload, vk_format, width, height, levels, bool(flags & 1))
+    rv.width, rv.height = max(1, width >> first), max(1, height >> first)
+    return rv
 
 
 def load_compressed_texture(filename: str, premultiply: bool) -> CompressedImage | None:
@@ -1599,7 +1702,11 @@ def load_compressed_texture(filename: str, premultiply: bool) -> CompressedImage
         return None
 
     with renpy.loader.load(fn, directory="images") as f:
-        rv = load_ktx2(f.read(), fn)
+        try:
+            rv = load_ktx2(f, fn, renpy.config.compressed_texture_max_size)
+        except ImportError:
+            # SDKs without the optional Zstandard decoder keep the original image.
+            return None
 
     if rv.vk_format not in formats:
         return None

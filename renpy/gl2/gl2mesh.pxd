@@ -48,6 +48,8 @@ cdef class Mesh:
     a GL2Model.
     """
 
+    cdef object __weakref__
+
     # The number of points that space has been allocated for.
     cdef public int allocated_points
 
@@ -89,6 +91,9 @@ cdef class Mesh:
     cdef Mesh get_cropped_mesh(self, Polygon p)
 
     cdef MeshBuffer buffers[3]
+    cdef GLuint vao
+    cdef unsigned long long vao_generation
+    cdef tuple vao_layout
     cdef bint draw_seen
     cdef unsigned long long draw_frame
 

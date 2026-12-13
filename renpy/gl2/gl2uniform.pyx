@@ -26,6 +26,7 @@ from renpy.display.render cimport Render
 from renpy.gl2.gl2statecache cimport GLStateCache
 
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from libc.string cimport memcmp, memcpy
 
 import random
 
@@ -50,47 +51,76 @@ cdef class Setter:
     cdef object set(self, GL2DrawingContext context, value):
         raise NotImplementedError()
 
-cdef class FloatSetter(Setter):
+cdef class NumericSetter(Setter):
+    # Cache the converted GL values, since games can mutate vectors and matrices in place.
+    cdef GLfloat previous[16]
+    cdef unsigned long long serial
+
+    cdef inline bint changed(self, GLStateCache cache, const void *data, size_t size) noexcept:
+        if self.serial == cache.reset_serial and not memcmp(self.previous, data, size):
+            return False
+        memcpy(self.previous, data, size)
+        self.serial = cache.reset_serial
+        return True
+
+
+cdef class FloatSetter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform1f(self.location, value)
+        cdef GLfloat[1] values = [value]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform1fv(self.location, 1, values)
 
 
-cdef class Vec2Setter(Setter):
+cdef class Vec2Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform2f(self.location, value[0], value[1])
+        cdef GLfloat[2] values = [value[0], value[1]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform2fv(self.location, 1, values)
 
 
-cdef class Vec3Setter(Setter):
+cdef class Vec3Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform3f(self.location, value[0], value[1], value[2])
+        cdef GLfloat[3] values = [value[0], value[1], value[2]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform3fv(self.location, 1, values)
 
 
-cdef class Vec4Setter(Setter):
+cdef class Vec4Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform4f(self.location, value[0], value[1], value[2], value[3])
+        cdef GLfloat[4] values = [value[0], value[1], value[2], value[3]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform4fv(self.location, 1, values)
 
 
-cdef class IntSetter(Setter):
+cdef class IntSetter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform1i(self.location, value)
+        cdef GLint[1] values = [value]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform1iv(self.location, 1, values)
 
 
-cdef class IVec2Setter(Setter):
+cdef class IVec2Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
 
-        glUniform2i(self.location, value[0], value[1])
+        cdef GLint[2] values = [value[0], value[1]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform2iv(self.location, 1, values)
 
-cdef class IVec3Setter(Setter):
+cdef class IVec3Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform3i(self.location, value[0], value[1], value[2])
+        cdef GLint[3] values = [value[0], value[1], value[2]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform3iv(self.location, 1, values)
 
 
-cdef class IVec4Setter(Setter):
+cdef class IVec4Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniform4i(self.location, value[0], value[1], value[2], value[3])
+        cdef GLint[4] values = [value[0], value[1], value[2], value[3]]
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniform4iv(self.location, 1, values)
 
 
-cdef class Mat2Setter(Setter):
+cdef class Mat2Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
         cdef Matrix m = value
         cdef GLfloat[4] values = [
@@ -98,10 +128,11 @@ cdef class Mat2Setter(Setter):
             m.xdy, m.ydy
             ]
 
-        glUniformMatrix2fv(self.location, 1, GL_FALSE, values)
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniformMatrix2fv(self.location, 1, GL_FALSE, values)
 
 
-cdef class Mat3Setter(Setter):
+cdef class Mat3Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
         cdef Matrix m = value
         cdef GLfloat[9] values = [
@@ -110,12 +141,15 @@ cdef class Mat3Setter(Setter):
             m.xdz, m.ydz, m.zdz
             ]
 
-        glUniformMatrix3fv(self.location, 1, GL_FALSE, values)
+        if self.changed(context.state_cache, values, sizeof(values)):
+            glUniformMatrix3fv(self.location, 1, GL_FALSE, values)
 
 
-cdef class Mat4Setter(Setter):
+cdef class Mat4Setter(NumericSetter):
     cdef object set(self, GL2DrawingContext context, value):
-        glUniformMatrix4fv(self.location, 1, GL_FALSE, (<Matrix> value).m)
+        cdef Matrix m = value
+        if self.changed(context.state_cache, m.m, 16 * sizeof(GLfloat)):
+            glUniformMatrix4fv(self.location, 1, GL_FALSE, m.m)
 
 NON_ARRAY_SETTERS = {
     "float" : FloatSetter,
@@ -630,11 +664,14 @@ cdef class InverseGetter(Getter):
 
     cdef Getter getter
     cdef Matrix matrix
+    cdef Matrix previous
+    cdef bint valid
 
     def __init__(self, uniform_name, getter):
         Getter.__init__(self, uniform_name)
         self.getter = getter
         self.matrix = Matrix(None)
+        self.previous = Matrix(None)
 
     def __repr__(self):
         return f"InverseGetter({self.getter!r})"
@@ -643,8 +680,14 @@ cdef class InverseGetter(Getter):
         value = self.getter.get(context, model)
 
         if type(value) is Matrix:
+            # Drawing contexts reuse mutable matrices, so compare the actual components.
+            if self.valid and memcmp(self.previous.m, (<Matrix>value).m, 16 * sizeof(float)) == 0:
+                return self.matrix
+            self.valid = False
             self.matrix.ctake(value)
             self.matrix.inplace_inverse()
+            self.previous.ctake(value)
+            self.valid = True
             return self.matrix
         else:
             raise TypeError("InverseGetter only works with Matrix values.")

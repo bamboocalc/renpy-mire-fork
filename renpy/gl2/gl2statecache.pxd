@@ -35,6 +35,10 @@ cdef class GLStateCache:
     # The currently bound shader program.
     cdef GLuint current_program
 
+    # Viewport restored after each shadow mesh in this draw pass.
+    cdef GLint pass_viewport[4]
+    cdef bint pass_viewport_known
+
     # The currently bound texture, for each of the first 32 texture units.
     cdef GLuint current_texture[32]
 
@@ -60,6 +64,7 @@ cdef class GLStateCache:
 
     # A bitmask of the currently enabled vertex attribute arrays.
     cdef unsigned int enabled_attrib_mask
+    cdef GLuint default_vao
 
     # Incremented by reset() to invalidate sampler-to-unit assignments.
     cdef unsigned long long reset_serial

@@ -68,8 +68,9 @@ cdef GLenum RGBA8 = 0x8058
 cdef GLenum TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
 cdef GLenum MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF
 
-# shortcut: KTX2 formats by OpenGL format, BC7 only for desktop GPUs; add ETC2 or ASTC rows when a mobile build needs them.
+# KTX2 Vulkan format to OpenGL internal format.
 COMPRESSED_FORMATS = {
+    131 : 0x83F0, # VK_FORMAT_BC1_RGB_UNORM_BLOCK, GL_COMPRESSED_RGB_S3TC_DXT1_EXT
     145 : 0x8E8C, # VK_FORMAT_BC7_UNORM_BLOCK, GL_COMPRESSED_RGBA_BPTC_UNORM
     146 : 0x8E8C, # VK_FORMAT_BC7_SRGB_BLOCK; the srgb property, not the file, picks sRGB decoding, like PNG files.
 }
@@ -103,7 +104,10 @@ def rtt_storage_bytes(key):
     the texture in drawable pixels.
     """
 
-    width, height, max_level = key
+    if key[0] == "depth":
+        return key[1] * key[2] * 4
+
+    width, height, max_level = key[1:] if len(key) == 4 else key
 
     rv = width * height
     level = 0
@@ -115,7 +119,7 @@ def rtt_storage_bytes(key):
         level += 1
         rv += width * height
 
-    return rv * 4
+    return rv * (8 if key[0] == "hdr" else 4)
 
 ################################################################################
 
@@ -294,6 +298,8 @@ cdef class TextureLoader:
             major, minor = 0, 0
         if "GL_EXT_texture_filter_anisotropic" in extensions or (not self.draw.gles and (major, minor) >= (4, 6)):
             glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY_EXT, &self.max_anisotropy)
+            if renpy.config.gl_max_anisotropy is not None:
+                self.max_anisotropy = max(1.0, min(self.max_anisotropy, float(renpy.config.gl_max_anisotropy)))
         # OpenGL ES 2.0 has no sized sRGB internal format.
         self.srgb_textures = ((major, minor) >= (3, 0) if self.draw.gles
             else "GL_EXT_texture_sRGB" in extensions or (major, minor) >= (2, 1))
@@ -321,10 +327,12 @@ cdef class TextureLoader:
                     self.delete_sync = NULL
         bptc = { "GL_ARB_texture_compression_bptc", "GL_EXT_texture_compression_bptc" } & extensions
 
-        if bptc and not renpy.uguu.gl.check_missing_functions(("glCompressedTexImage2D",)):
-            self.compressed_formats = { 145, 146 }
-        else:
-            self.compressed_formats = set()
+        self.compressed_formats = set()
+        if not renpy.uguu.gl.check_missing_functions(("glCompressedTexImage2D",)):
+            if bptc:
+                self.compressed_formats.update((145, 146))
+            if not self.draw.gles and (major, minor) >= (2, 1) and "GL_EXT_texture_compression_s3tc" in extensions:
+                self.compressed_formats.add(131)
 
         self.max_samples = 0
         self.msaa_unsupported = set()
@@ -635,8 +643,7 @@ cdef class TextureLoader:
 
     def take_freed(self, storage):
         """
-        Returns the number of a texture that was freed since the last cleanup with storage matching `storage`,
-        and gives it up to the caller. Returns 0 if there isn't one.
+        Reuse matching storage freed this frame before taking it from the bounded pool.
         """
 
         if storage is None:
@@ -650,7 +657,7 @@ cdef class TextureLoader:
             self.allocated.discard(number)
             return number
 
-        return 0
+        return self.take_pooled_texture(storage)
 
     def render_to_texture(self, what, properties, oversample=1.0):
         """
@@ -732,15 +739,27 @@ cdef class TextureLoader:
 
         del self.free_list[:count]
 
+        # Both kinds of render target share the pool's byte budget and expiry.
+        for number, key, size in self.rtt_free_list:
+            self.recyclable_rtts.setdefault(key, []).append((number, size))
+        self.rtt_free_list = [ ]
+
+        pool_limit = self.rtt_pool_limit()
         if (limit == 0 or freed < limit) and self.recyclable_rtts:
             for storage, bucket in list(self.recyclable_rtts.items()):
                 rcount = 0
+                storage_bytes = rtt_storage_bytes(storage)
                 for texture_number, texture_size in bucket:
                     if limit > 0 and freed >= limit:
                         break
-                    self.delete_texture(texture_number)
+                    if not flush and self.rtt_pool_bytes + storage_bytes <= pool_limit:
+                        self.rtt_pool.setdefault(storage, []).append((texture_number, texture_size, self.cleanup_count))
+                        self.rtt_pool_bytes += storage_bytes
+                        self.total_texture_size += texture_size
+                    else:
+                        self.delete_texture(texture_number)
+                        freed += texture_size
                     self.pending_free_bytes = max(0, self.pending_free_bytes - texture_size)
-                    freed += texture_size
                     rcount += 1
                 if rcount >= len(bucket):
                     del self.recyclable_rtts[storage]
@@ -748,23 +767,6 @@ cdef class TextureLoader:
                     del bucket[:rcount]
                 if limit > 0 and freed >= limit:
                     break
-
-        # Pool freed render-to-texture textures, while they fit.
-        pool_limit = self.rtt_pool_limit()
-
-        for number, key, size in self.rtt_free_list:
-            self.pending_free_bytes = max(0, self.pending_free_bytes - size)
-            storage = rtt_storage_bytes(key)
-
-            if flush or self.rtt_pool_bytes + storage > pool_limit:
-                self.delete_texture(number)
-                continue
-
-            self.rtt_pool.setdefault(key, [ ]).append((number, size, self.cleanup_count))
-            self.rtt_pool_bytes += storage
-            self.total_texture_size += size
-
-        self.rtt_free_list = [ ]
 
         if not self.free_list and not self.recyclable_rtts and not self.rtt_free_list:
             self.pending_free_bytes = 0
@@ -1091,7 +1093,8 @@ cdef class GLTexture(GL2Model):
         is_hdr = isinstance(image, renpy.display.im.HDRImage)
         internal_format = GL_RGBA16F if is_hdr else COMPRESSED_FORMATS[image.vk_format]
         if not is_hdr and self.properties.get("srgb", False):
-            internal_format = 0x8E8D # GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+            # GL_COMPRESSED_SRGB_S3TC_DXT1_EXT or GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM.
+            internal_format = 0x8C4C if image.vk_format == 131 else 0x8E8D
 
         max_level = min(len(image.levels) - 1, renpy.config.max_mipmap_level) if self.has_mipmaps() else 0
 
@@ -1259,6 +1262,9 @@ cdef class GLTexture(GL2Model):
         cdef bint allocate
         cdef Matrix transform = Matrix.ctexture_projection(cw, ch)
         cdef int msaa_samples = properties.get("msaa", 0)
+        cdef bint depth_only = (properties.get("gltf_depth_only", False)
+            and properties.get("depth_texture", False) and properties.get("gltf_depth_required", False)
+            and not self.properties["hdr"] and msaa_samples <= 1)
         cdef bint use_msaa = False
         cdef bint attached_color = False
         cdef GLenum msaa_format = GL_RGBA16F if self.properties["hdr"] else (
@@ -1273,7 +1279,13 @@ cdef class GLTexture(GL2Model):
         max_level = renpy.config.max_mipmap_level if self.has_mipmaps() else 0
         color_key = ("color", kind, tw, th)
 
-        if kind == "rgba":
+        if depth_only:
+            # Shadow samplers use only the depth attachment. The FBO already has a color renderbuffer.
+            rtt_pool_key = None
+            self.properties["allocated_size"] = 0
+            self.texture_width = tw
+            self.texture_height = th
+        elif kind == "rgba":
             rtt_pool_key = (tw, th, max_level)
             self.storage = None
             premultiplied = loader.take_pooled_texture(rtt_pool_key)
@@ -1282,7 +1294,7 @@ cdef class GLTexture(GL2Model):
             self.storage = (kind, tw, th, max_level)
             premultiplied = loader.take_freed(self.storage)
 
-        allocate = not premultiplied
+        allocate = not premultiplied and not depth_only
 
         if allocate:
             glGenTextures(1, &premultiplied)
@@ -1295,7 +1307,11 @@ cdef class GLTexture(GL2Model):
         if use_direct_rtt:
             direct = self.can_render_directly(tw, th, depth_rb)
 
-        self.allocate_texture(premultiplied, tw, th, properties, allocate)
+        if not use_direct_rtt:
+            (<GL2Draw> draw).ensure_fbo_size(tw, th)
+
+        if not depth_only:
+            self.allocate_texture(premultiplied, tw, th, properties, allocate)
 
         depth_texture = None
         complete = False
@@ -1378,7 +1394,7 @@ cdef class GLTexture(GL2Model):
                     glBlitFramebuffer(0, 0, tw, th, 0, 0, tw, th, blit_mask, GL_NEAREST)
                     glBindFramebuffer(GL_FRAMEBUFFER, draw.fbo)
                     draw.current_fbo = draw.fbo
-                else:
+                elif not depth_only:
                     glBindTexture(GL_TEXTURE_2D, premultiplied)
                     if not self.properties["hdr"]:
                         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th)
@@ -1390,15 +1406,15 @@ cdef class GLTexture(GL2Model):
                     self.detach_depth_texture()
                 if attached_color:
                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, draw.color_renderbuffer)
-                if not complete:
+                if not complete and premultiplied:
                     glDeleteTextures(1, &premultiplied)
                     loader.allocated.discard(premultiplied)
                     loader.total_texture_size -= self.properties.get("allocated_size", 0)
                 draw.change_fbo(previous_fbo)
 
-        self.mipmap_texture(premultiplied, tw, th, properties)
-
-        self.set_number(premultiplied)
+        if not depth_only:
+            self.mipmap_texture(premultiplied, tw, th, properties)
+            self.set_number(premultiplied)
         self.rtt_pool_key = rtt_pool_key
         self.loaded = True
 
@@ -1814,6 +1830,9 @@ cdef class GLTexture(GL2Model):
 
         cdef GL2Draw draw = self.loader.draw
 
+        if not direct or depth:
+            draw.ensure_fbo_size(self.texture_width, self.texture_height)
+
         if direct:
             draw.change_fbo(draw.texture_fbo)
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0)
@@ -2022,7 +2041,7 @@ cdef class GLTexture(GL2Model):
     def __del__(self):
         try:
             # A texture from before a context reset has no number or size left to release.
-            if (self.loaded or self.uploading) and self.generation == self.loader.generation:
+            if self.number and (self.loaded or self.uploading) and self.generation == self.loader.generation:
                 if "compressed_size" in self.properties:
                     texture_size = self.properties["compressed_size"]
                 elif "allocated_size" in self.properties:

@@ -82,7 +82,7 @@ def test_ktx2_levels_and_premultiplied_flag():
     ("data", "message"),
     [
         (b"PNG" + make_ktx2()[3:], "not a KTX2 file"),
-        (make_ktx2(scheme=2), "no supercompression"),
+        (make_ktx2(scheme=1), "unsupported KTX2 supercompression"),
         (make_ktx2()[:-1], "truncated"),
         (make_ktx2()[:60], "truncated"),
         (make_ktx2()[:100], "truncated"),
@@ -95,6 +95,18 @@ def test_ktx2_rejects_unsupported_files(data, message):
         im.load_ktx2(data, "tex.ktx2")
 
 
+def test_bc1_opaque_sibling_requires_driver_support_and_eight_byte_blocks(gpu):
+    """A BC1 level occupies half the bytes of BC7 and needs its own capability."""
+    texture = im.UnoptimizedTexture(im.Image("tex.png"))
+    gpu.files["tex.ktx2"] = make_ktx2(levels=[b"x" * 16, b"y" * 8], vk_format=131)
+    assert texture.load() == "decoded png"
+    gpu.loader.compressed_formats.add(131)
+    assert texture.load().compressed_size == 24
+    gpu.files["tex.ktx2"] = make_ktx2(vk_format=131)
+    with pytest.raises(ValueError, match="level size"):
+        texture.load()
+
+
 def test_raw_texture_uses_supported_sibling(gpu):
     """The compressed sibling replaces the image file only while the setting is on."""
 
@@ -103,6 +115,55 @@ def test_raw_texture_uses_supported_sibling(gpu):
     assert isinstance(texture.load(), im.CompressedImage)
     renpy.config.compressed_textures = False
     assert texture.load() == "decoded png"
+
+
+@pytest.mark.parametrize("scheme", [0, 2])
+def test_mip_limit_preserves_logical_size_and_omits_unused_blocks(gpu, mocker, scheme):
+    """A capped texture keeps its layout and skips even a corrupt, unused Zstd frame."""
+    levels = [b"a" * 32, b"b" * 16]
+    if scheme:
+        zstd = pytest.importorskip("zstandard")
+        levels = [b"x" * 32, zstd.ZstdCompressor().compress(levels[1])]
+    data = bytearray(make_ktx2(levels=levels, scheme=scheme))
+    struct.pack_into("<Q", data, 80 + 24 + 16, 16)
+    gpu.files["tex.ktx2"] = bytes(data)
+    mocker.patch.object(renpy.config, "compressed_texture_max_size", 4)
+    image = im.UnoptimizedTexture(im.Image("tex.qoi")).load()
+    assert image.get_size() == (8, 4)
+    assert (image.width, image.height, image.compressed_size) == (4, 2, 16)
+    assert image.data == b"b" * 16
+    assert image.levels == [(0, 16)]
+
+
+def test_mip_limit_never_reads_the_skipped_level():
+    """The unused top level can be the majority of the file, even when uncompressed."""
+    data = make_ktx2()
+    start, length = struct.unpack_from("<2Q", data, 80)
+
+    class CheckedStream(io.BytesIO):
+        def read(self, size=-1):
+            assert size >= 0
+            assert self.tell() >= start + length or self.tell() + size <= start
+            return super().read(size)
+
+    image = im.load_ktx2(CheckedStream(data), "tex.ktx2", max_size=4)
+    assert image.premultiplied and image.data == b"\x02" * 16
+
+
+def test_zstd_missing_uses_original_texture(gpu, mocker):
+    """An SDK without the optional decoder still loads the fallback image."""
+    mocker.patch.object(im, "_ktx2_zstd_decoder", side_effect=ImportError)
+    gpu.files["tex.ktx2"] = make_ktx2(scheme=2)
+    assert im.UnoptimizedTexture(im.Image("tex.png")).load() == "decoded png"
+
+
+def test_zstd_rejects_excessive_output():
+    """A frame must match the BC7 block count before the decoder allocates its output."""
+    zstd = pytest.importorskip("zstandard")
+    data = bytearray(make_ktx2(levels=[zstd.ZstdCompressor().compress(b"x" * 65536)], scheme=2))
+    struct.pack_into("<Q", data, 80 + 16, 32)
+    with pytest.raises(ValueError, match="frame size"):
+        im.load_ktx2(bytes(data), "tex.ktx2")
 
 
 @pytest.mark.parametrize("case", ["no-sibling", "no-bc7", "other-format", "too-large"])

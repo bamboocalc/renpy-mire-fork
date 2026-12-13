@@ -213,6 +213,26 @@ def test_recyclable_rtt_reuse_and_pending_free_bytes(loader):
     assert loader.take_freed(storage) == 0
 
 
+@pytest.mark.parametrize("storage", [("hdr", 10, 10, 0), ("depth", 10, 10), ("srgb", 10, 10, 0)])
+def test_render_target_reuses_only_matching_pooled_storage(loader, storage):
+    """A same-frame target takes priority over matching storage from earlier frames."""
+    size = rtt_storage_bytes(storage)
+    loader.rtt_pool[storage] = [(7, size, 1)]
+    loader.allocated.add(7)
+    texture = make_loaded_texture(loader, 11)
+    texture.storage = storage
+    del texture
+
+    assert loader.take_freed(("hdr", 10, 10, 1)) == 0
+    assert loader.take_freed(storage) == 11
+    assert loader.take_freed(storage) == 7
+    assert loader.take_freed(storage) == 0
+    assert loader.rtt_pool == {}
+    # As with make_loaded_texture, the synthetic pool entry starts with zero bytes accounted.
+    assert loader.rtt_pool_bytes == -size
+    assert loader.pending_free_bytes == 0
+
+
 def test_im_cleanout_does_not_drop_preloads_for_pending_free_bytes(mocker):
     """High pending_free_bytes must not poison preload_dropped by failing cleanout()."""
     cache = renpy.display.im.Cache()
@@ -261,6 +281,9 @@ def test_msaa_cache_clears_on_new_context(loader):
         pytest.param((4, 4, 1000), (16 + 4 + 1) * 4, id="full-chain"),
         pytest.param((8, 2, 1000), (16 + 4 + 2 + 1) * 4, id="elongated"),
         pytest.param((1, 1, 1000), 4, id="one-pixel"),
+        pytest.param(("hdr", 8, 2, 1000), (16 + 4 + 2 + 1) * 8, id="rgba16f"),
+        pytest.param(("depth", 8, 2), 16 * 4, id="depth24"),
+        pytest.param(("srgb", 8, 2, 0), 16 * 4, id="srgb"),
     ],
 )
 def test_rtt_storage_bytes_counts_each_allocated_level(key, expected):

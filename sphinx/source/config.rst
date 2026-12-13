@@ -408,6 +408,12 @@ Display
     The default value of the :ref:`u_lod_bias <u-lod-bias>` uniform,
     which controls the mipmap level Ren'Py uses.
 
+.. var:: config.gl_max_anisotropy = None
+
+    Limits anisotropic texture filtering to this many samples, up to the
+    driver's limit. A value of 1 disables anisotropic filtering. The
+    default of None uses the driver's limit.
+
 .. var:: config.gl_program_cache = False
 
     If True, Ren'Py caches compiled OpenGL programs on disk for reuse on
@@ -1767,18 +1773,32 @@ Showing Images
     Ren'Py uploads BC7 data (``VK_FORMAT_BC7_UNORM_BLOCK`` or
     ``VK_FORMAT_BC7_SRGB_BLOCK``) when the GPU reports
     ``GL_ARB_texture_compression_bptc`` or ``GL_EXT_texture_compression_bptc``.
-    Otherwise, or when the KTX2 file is larger than the GPU allows, it loads
+    Opaque BC1 RGB data (``VK_FORMAT_BC1_RGB_UNORM_BLOCK``) is supported on
+    desktop OpenGL 2.1 or newer with ``GL_EXT_texture_compression_s3tc``.
+    For unsupported formats or sizes, Ren'Py loads
     the image file. The file's UNORM or SRGB format doesn't change sampling;
     as with image files, colors are decoded from sRGB only when the texture
     uses sRGB storage, as GLTF color maps do.
 
-    The KTX2 file must be 2D, with one face, no array layers, and no
-    supercompression. It should contain every mipmap level, since Ren'Py
+    The KTX2 file must be 2D, with one face and no array layers.
+    BC1 and BC7 levels may use Zstandard supercompression when the Python
+    ``zstandard`` package or the Linux system library ``libzstd.so.1``
+    is available. Otherwise Ren'Py loads the
+    original image for such files.
+
+    The file should contain every mipmap level, since Ren'Py
     can't generate mipmaps for compressed data. When the texture is
     premultiplied, as textures are by default, the colors must be
     premultiplied by alpha and the file's data format descriptor must set
     the premultiplied alpha flag. A file whose flag doesn't match the
     texture raises an exception.
+
+.. var:: config.compressed_texture_max_size = None
+
+    When set to a positive integer, Ren'Py skips the largest KTX2 mipmap
+    levels until both dimensions fit this limit or only one level remains.
+    The image keeps its original layout size. This can reduce texture
+    memory at the cost of fine detail. None keeps all levels.
 
 .. var:: config.gltf_model_cache_size_mb = 0
 

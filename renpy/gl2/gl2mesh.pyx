@@ -34,10 +34,16 @@ from renpy.gl2.gl2statecache cimport SCRATCH_POSITION, SCRATCH_ATTRIBUTE, SCRATC
 
 
 dead_buffers = []
+dead_vaos = []
 
 def drain_dead_buffers(GLStateCache cache):
     cdef GLuint name
     cdef unsigned long long generation
+
+    for name, generation in dead_vaos:
+        if generation == cache.buffer_generation and cache.core_profile:
+            glDeleteVertexArrays(1, &name)
+    dead_vaos.clear()
 
     if not dead_buffers:
         return
@@ -168,6 +174,9 @@ cdef class Mesh:
 
         if dead_buffers is None:
             return
+
+        if self.vao and dead_vaos is not None:
+            dead_vaos.append((self.vao, self.vao_generation))
 
         for i in range(3):
             if self.buffers[i].name:

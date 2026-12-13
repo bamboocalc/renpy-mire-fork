@@ -80,6 +80,7 @@ cdef class GL2Draw:
 
     # The color texture object used for offscreen rendering.
     cdef public GLuint color_renderbuffer
+    cdef public int fbo_width, fbo_height
 
     # The depth renderbuffer object used for offscreen rendering.
     cdef public GLuint depth_renderbuffer
@@ -142,6 +143,7 @@ cdef class GL2Draw:
     cdef void create_default_vao(self) noexcept nogil
 
     cdef void change_fbo(self, GLuint fbo)
+    cdef void ensure_fbo_size(self, int width, int height)
 
     cdef void invalidate_depth(self)
 

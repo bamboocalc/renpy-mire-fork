@@ -27,6 +27,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 
 import renpy
 
@@ -1097,6 +1098,7 @@ class ShaderCache(object):
         self.program_cache = {}
         self.program_cache_loaded = False
         self.program_cache_dirty = False
+        self.next_program_cache_save = 0.0
         self.program_binary_supported = binary_supported and renpy.config.gl_program_cache
         self.program_cache_size = 0
 
@@ -1255,6 +1257,17 @@ class ShaderCache(object):
         except Exception:
             renpy.display.log.write("Could not cache shader program %r.", partnames)
             renpy.display.log.exception()
+
+    def save_program_cache_if_idle(self):
+        """Checkpoint one batch of newly compiled programs during idle time."""
+        if not self.program_cache_dirty or self.predicted or not self.program_binary_supported:
+            return
+
+        now = time.monotonic()
+        if now >= self.next_program_cache_save:
+            # Limit rewrites even when the cache directory is unwritable.
+            self.next_program_cache_save = now + 5.0
+            self.save_program_cache()
 
     def save_program_cache(self):
         if not self.program_cache_dirty or not self.program_binary_supported:

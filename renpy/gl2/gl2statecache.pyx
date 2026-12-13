@@ -79,6 +79,7 @@ cdef class GLStateCache:
         self.current_element_buffer = 0
 
         self.current_program = 0
+        self.pass_viewport_known = False
 
         # 0 is not GL_TEXTURE0, so this forces the first activate call.
         self.current_active_texture = 0

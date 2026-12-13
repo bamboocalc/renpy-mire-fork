@@ -694,22 +694,61 @@ cdef class Program:
 
         mesh.upload_buffers(cache, &vbo, &abo, &ibo)
 
-        # Set up the attributes and build the mask of required attribute arrays.
-        for a in self.attributes:
-            if a.name == "a_position":
-                set_attribute_pointer(cache, vbo, a.location, mesh.point_size, mesh.point_size, mesh.point_data, 0)
-                required_mask |= (<unsigned int> 1 << a.location)
-            else:
-                try:
-                    offset = attribute_offsets[a.name]
-                    set_attribute_pointer(cache, abo, a.location, a.size, mesh.layout.stride, mesh.attribute, <int> offset)
-                    required_mask |= (<unsigned int> 1 << a.location)
-                except KeyError:
-                    shader_name = "+".join(self.name)
-                    raise ShaderError(f"Shader {shader_name} requires attribute {a.name}, but it is not in the mesh.")
+        # A VAO owns the element binding and attribute mask. Only cache persistent streams.
+        cdef GLuint vao = 0
+        cdef GLuint previous_element = 0
+        cdef unsigned int previous_mask = 0
+        cdef bint create_vao = False
+        if (cache.core_profile and cache.default_vao and mesh.points >= 64 and vbo and ibo
+                and vbo == mesh.buffers[SCRATCH_POSITION].name and ibo == mesh.buffers[SCRATCH_INDEX].name
+                and (not mesh.layout.stride or (abo and abo == mesh.buffers[SCRATCH_ATTRIBUTE].name))):
+            if mesh.vao_generation != cache.buffer_generation:
+                mesh.vao = 0
+                mesh.vao_layout = None
+            if not mesh.vao:
+                glGenVertexArrays(1, &vao)
+                create_vao = vao != 0
+            elif (mesh.vao_layout[0] is self.attributes and mesh.vao_layout[1] == mesh.point_size
+                    and mesh.vao_layout[2] == mesh.layout.stride and mesh.vao_layout[3] == attribute_offsets):
+                vao = mesh.vao
 
-        # Enable and disable only the vertex attrib arrays that changed.
-        cache.sync_attrib_arrays(required_mask)
+        if create_vao:
+            previous_element = cache.current_element_buffer
+            previous_mask = cache.enabled_attrib_mask
+            glBindVertexArray(vao)
+            cache.current_element_buffer = 0
+            cache.enabled_attrib_mask = 0
+
+        if not vao or create_vao:
+            try:
+                # Set up the attributes and build the mask of required attribute arrays.
+                for a in self.attributes:
+                    if a.name == "a_position":
+                        set_attribute_pointer(cache, vbo, a.location, mesh.point_size, mesh.point_size, mesh.point_data, 0)
+                        required_mask |= (<unsigned int> 1 << a.location)
+                    else:
+                        try:
+                            offset = attribute_offsets[a.name]
+                            set_attribute_pointer(cache, abo, a.location, a.size, mesh.layout.stride, mesh.attribute, <int> offset)
+                            required_mask |= (<unsigned int> 1 << a.location)
+                        except KeyError:
+                            shader_name = "+".join(self.name)
+                            raise ShaderError(f"Shader {shader_name} requires attribute {a.name}, but it is not in the mesh.")
+
+                # Enable and disable only the vertex attrib arrays that changed.
+                cache.sync_attrib_arrays(required_mask)
+                if create_vao:
+                    cache.bind_element_buffer(ibo)
+                    mesh.vao_layout = (self.attributes, mesh.point_size, mesh.layout.stride, attribute_offsets.copy())
+                    mesh.vao_generation = cache.buffer_generation
+                    mesh.vao = vao
+            finally:
+                if create_vao:
+                    glBindVertexArray(cache.default_vao)
+                    cache.current_element_buffer = previous_element
+                    cache.enabled_attrib_mask = previous_mask
+                    if not mesh.vao:
+                        glDeleteVertexArrays(1, &vao)
 
         cdef Setter setter
 
@@ -739,7 +778,12 @@ cdef class Program:
                 rgb_eq, src_rgb, dst_rgb, alpha_eq, src_alpha, dst_alpha = properties["blend_func"]
                 cache.set_blend(rgb_eq, alpha_eq, src_rgb, dst_rgb, src_alpha, dst_alpha)
 
-        draw_mesh_elements(cache, ibo, mesh)
+        if vao:
+            glBindVertexArray(vao)
+            glDrawElements(GL_TRIANGLES, 3 * mesh.triangles, GL_UNSIGNED_INT, NULL)
+            glBindVertexArray(cache.default_vao)
+        else:
+            draw_mesh_elements(cache, ibo, mesh)
 
         if properties:
 

@@ -474,10 +474,21 @@ cdef class GL2Draw:
             sync_frames = -sync_frames
 
         vsync = int(os.environ.get("RENPY_GL_VSYNC", sync_frames))
-
         renpy.display.interface.frame_duration = 1.0 * abs(vsync) / refresh_rate
+        if not renpy.config.gl_vsync:
+            vsync = 0
 
         renpy.display.log.write("swap interval: %r frames", vsync)
+
+    def update_refresh_rate(self):
+        rate = pygame.display.get_refresh_rate()
+        info = renpy.display.get_info()
+        if rate > 0 and rate != info.refresh_rate:
+            info.refresh_rate = rate
+            previous = vsync
+            self.select_framerate()
+            if renpy.config.gl_vsync and previous != vsync:
+                pygame.display.gl_set_attribute(pygame.GL_SWAP_CONTROL, vsync)
 
     def gl_context_versions(self, gles):
         """
@@ -621,28 +632,7 @@ cdef class GL2Draw:
         else:
             fullscreen = renpy.game.preferences.fullscreen
 
-        # Handle swap control.
-        target_framerate = renpy.game.preferences.gl_framerate
-        refresh_rate = renpy.display.get_info().refresh_rate
-
-        if not refresh_rate:
-            refresh_rate = 60
-
-        if target_framerate is None:
-            sync_frames = 1
-        else:
-            sync_frames = int(round(1.0 * refresh_rate) / target_framerate)
-            if sync_frames < 1:
-                sync_frames = 1
-
-        if renpy.game.preferences.gl_tearing:
-            sync_frames = -sync_frames
-
-        vsync = int(os.environ.get("RENPY_GL_VSYNC", sync_frames))
-
-        renpy.display.interface.frame_duration = 1.0 * abs(vsync) / refresh_rate
-
-        renpy.display.log.write("swap interval: %r frames", vsync)
+        self.select_framerate()
 
         # Determine the GLES mode, the actual window size to request, and the
         # window flags to use. (These are platform dependent.)
@@ -851,6 +841,7 @@ cdef class GL2Draw:
         glBindVertexArray(vao)
 
         self.default_vao = vao
+        self.state_cache.default_vao = vao
 
     def on_resize(self, first=False, full_reset=False):
 
@@ -1017,6 +1008,7 @@ cdef class GL2Draw:
             self.texture_loader.cleanup()
 
         self.auto_mipmap = self.draw_per_virt < 0.75
+        self.update_refresh_rate()
 
     def resize(self):
         """
@@ -1280,6 +1272,27 @@ cdef class GL2Draw:
 
 
 
+    cdef void ensure_fbo_size(self, int width, int height):
+        # Large offscreen renders still need the full copy target and shared depth buffer.
+        if width <= self.fbo_width and height <= self.fbo_height:
+            return
+
+        width = min(max(width, self.fbo_width), self.texture_loader.max_texture_width)
+        height = min(max(height, self.fbo_height), self.texture_loader.max_texture_height)
+        cdef GLint previous
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous)
+        glBindRenderbuffer(GL_RENDERBUFFER, self.color_renderbuffer)
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height)
+        if self.depth_renderbuffer:
+            glBindRenderbuffer(GL_RENDERBUFFER, self.depth_renderbuffer)
+            if self.gles:
+                depth_format = GL_DEPTH_COMPONENT24 if renpy.config.depth_size >= 24 else GL_DEPTH_COMPONENT16
+            else:
+                depth_format = GL_DEPTH_COMPONENT
+            glRenderbufferStorage(GL_RENDERBUFFER, depth_format, width, height)
+        glBindRenderbuffer(GL_RENDERBUFFER, previous)
+        self.fbo_width, self.fbo_height = width, height
+
     def init_fbo(GL2Draw self):
         """
         *Internal*
@@ -1334,11 +1347,10 @@ cdef class GL2Draw:
         self.texture_loader.max_texture_width = width
         self.texture_loader.max_texture_height = height
 
-        # Full-size fbo.
+        # Keep the texture limit independent of the scratch framebuffer's allocation.
+        self.fbo_width = self.fbo_height = 0
+        self.ensure_fbo_size(max(1, self.drawable_size[0]), max(1, self.drawable_size[1]))
         self.change_fbo(self.fbo)
-
-        glBindRenderbuffer(GL_RENDERBUFFER, self.color_renderbuffer)
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height)
 
         glFramebufferRenderbuffer(
             GL_FRAMEBUFFER,
@@ -1347,17 +1359,6 @@ cdef class GL2Draw:
             self.color_renderbuffer)
 
         if renpy.config.depth_size:
-
-            glBindRenderbuffer(GL_RENDERBUFFER, self.depth_renderbuffer)
-
-            if self.gles:
-                if renpy.config.depth_size >= 24:
-                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height)
-                else:
-                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height)
-
-            else:
-                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT, width, height)
 
             glFramebufferRenderbuffer(
                 GL_FRAMEBUFFER,
@@ -1613,6 +1614,7 @@ cdef class GL2Draw:
             y = 0
             w = surf.width * self.draw_per_virt
             h = surf.height * self.draw_per_virt
+            self.ensure_fbo_size(int(w + 0.5), int(h + 0.5))
         else:
             x, y, w, h = self.drawable_viewport
 
@@ -2557,7 +2559,10 @@ cdef class GL2DrawingContext:
             model_stats["triangles"] += mesh.triangles
         shadow_viewport = self.properties.get("gltf_shadow_viewport")
         if shadow_viewport is not None:
-            glGetIntegerv(GL_VIEWPORT, previous_viewport)
+            if not self.state_cache.pass_viewport_known:
+                glGetIntegerv(GL_VIEWPORT, self.state_cache.pass_viewport)
+                self.state_cache.pass_viewport_known = True
+            previous_viewport[:] = self.state_cache.pass_viewport
             glViewport(shadow_viewport[0], shadow_viewport[1], shadow_viewport[2], shadow_viewport[3])
         self.state_cache.set_depth_test(self.has_depth and self.properties.get("depth_test", True))
         if alpha_to_coverage:

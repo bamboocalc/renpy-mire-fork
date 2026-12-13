@@ -35,6 +35,23 @@ def window_environment(mocker):
     return preferences
 
 
+def test_refresh_change_updates_pacing_for_current_window(mocker, window_environment, monkeypatch):
+    """Moving to another display updates the frame budget and ignores unavailable readings."""
+    monkeypatch.delenv("RENPY_GL_VSYNC", raising=False)
+    window_environment.gl_framerate = None
+    window_environment.gl_tearing = False
+    info = SimpleNamespace(refresh_rate=60)
+    mocker.patch.object(renpy.display, "get_info", return_value=info)
+    mocker.patch.object(renpy.pygame.display, "get_refresh_rate", side_effect=[90, 0])
+    mocker.patch.object(renpy.pygame.display, "gl_set_attribute")
+    mocker.patch.object(renpy.gl2.gl2draw, "vsync", 1)
+    draw = make_draw(1.0, {})
+    draw.update_refresh_rate()
+    draw.update_refresh_rate()
+    assert info.refresh_rate == 90
+    assert renpy.display.interface.frame_duration == pytest.approx(1 / 90)
+
+
 def test_resize_ignores_saved_size_dpi_and_fullscreen(mocker, window_environment):
     """
     With a test window size, resize uses exactly that size in a plain window.

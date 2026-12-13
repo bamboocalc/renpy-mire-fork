@@ -38,6 +38,29 @@ def shader_parts(mocker):
     mocker.patch.dict(shadercache.shader_part)
 
 
+def test_idle_program_cache_waits_for_predictions_and_batches_writes(mocker):
+    """A busy compile queue and repeated idle polls cannot force a rewrite per shader."""
+    cache = shadercache.ShaderCache("test", False)
+    cache.program_binary_supported = True
+    cache.program_cache_dirty = True
+    write = mocker.patch.object(cache, "save_program_cache")
+    now = mocker.patch.object(shadercache.time, "monotonic", return_value=11.0)
+    cache.predicted[("test",)] = ("test",)
+    cache.save_program_cache_if_idle()
+    write.assert_not_called()
+    cache.predicted.clear()
+    cache.save_program_cache_if_idle()
+    cache.save_program_cache_if_idle()
+    write.assert_called_once()
+    now.return_value = 16.0
+    cache.save_program_cache_if_idle()
+    assert write.call_count == 2
+    cache.program_cache_dirty = False
+    now.return_value = 22.0
+    cache.save_program_cache_if_idle()
+    assert write.call_count == 2
+
+
 def test_undeclared_legacy_syntax_is_inferred_as_oldest_dialect(shader_parts) -> None:
     """
     A part that declares no dialect but uses gl_FragColor is treated as GLSL ES 1.00, so games written
