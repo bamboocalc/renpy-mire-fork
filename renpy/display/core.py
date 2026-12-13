@@ -218,6 +218,16 @@ def get_time() -> float:
     return time_base + (time.perf_counter() - perf_base) * time_mult
 
 
+def _rebase_transition(clocks, starts, duration):
+    """Keep a blocking transition and its completion timer on the same clock."""
+    if duration <= 0.1 or starts.get(None) is None:
+        return
+    delay = duration - 0.05
+    starts[None] += delay
+    for box, index in clocks:
+        box.start_times[index] = box.anim_times[index] = starts[None]
+
+
 def get_size() -> tuple[int, int]:
     """
     Returns the screen size. Always returns at least (256, 256), to make sure
@@ -692,6 +702,7 @@ class Interface:
         # PNG data and the surface for the current file screenshot.
         self.screenshot = None
         self.screenshot_surface = None
+        self.tasks_expensive = True
 
         self.old_scene = {}
         self.transition = {}
@@ -2416,7 +2427,10 @@ class Interface:
             repeat = True
             rv = None
 
-            pause_start = get_time()
+            pause_start = None if renpy.config.rebase_slow_draws and pause is not None else get_time()
+            if pause_start is None:
+                # A focus change can restart the interaction before its first draw.
+                self.interact_time = None
 
             while repeat:
                 self.interaction_counter += 1
@@ -2436,6 +2450,8 @@ class Interface:
                     **kwargs,
                 )
 
+                if pause_start is None:
+                    pause_start = self.interact_time
                 self.start_interact = False
 
             return rv
@@ -2480,7 +2496,10 @@ class Interface:
             renpy.plog(2, "before gc")
 
             if count[2] >= renpy.config.gc_thresholds[2]:
-                gen = 2
+                if not self.tasks_expensive and count[2] < renpy.config.gc_thresholds[2] * 2:
+                    gen = 1
+                else:
+                    gen = 2
             elif count[1] >= renpy.config.gc_thresholds[1]:
                 gen = 1
             else:
@@ -2600,6 +2619,15 @@ class Interface:
             self.force_prediction = False
 
         if expensive:
+            if renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
+                shader_deadline = time.perf_counter_ns() + 10_000_000
+                while renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
+                    renpy.gl2.gl2shadercache.preload_predicted_shader()
+                    if time.perf_counter_ns() >= shader_deadline:
+                        break
+            cache = getattr(renpy.display.draw, "shader_cache", None)
+            if renpy.config.gl_program_cache and getattr(cache, "program_cache_dirty", False) and not self.event_peek(False):
+                cache.save_program_cache_if_idle()
             renpy.plog(1, "end tasks (expensive)")
         else:
             renpy.plog(1, "end tasks (inexpensive)")
@@ -2853,6 +2881,8 @@ class Interface:
         for layer in renpy.config.layers:
             add_layer(layers_root, layer)
 
+        transition_clocks = []
+
         def add_layers_to_root(d, st=None, at=None):
             """
             This adds layers_root to root_widget, perhaps transforming it
@@ -2863,11 +2893,15 @@ class Interface:
 
             if not at_list:
                 root_widget.add(d, st, at)
+                if trans_pause and renpy.config.rebase_slow_draws:
+                    transition_clocks.append((root_widget, len(root_widget.start_times) - 1))
                 return
 
             rv = renpy.display.layout.MultiBox(layout="fixed")
             rv.adjust_times = True
             rv.add(d, st, at)
+            if trans_pause and renpy.config.rebase_slow_draws:
+                transition_clocks.append((rv, 0))
 
             new_transform = None
 
@@ -2920,6 +2954,8 @@ class Interface:
 
                 pb = renpy.display.behavior.PauseBehavior(trans.delay)
                 root_widget.add(pb, transition_time, transition_time)
+                if renpy.config.rebase_slow_draws:
+                    transition_clocks.append((root_widget, len(root_widget.start_times) - 1))
                 focus_roots.append(pb)
 
         else:
@@ -3176,6 +3212,8 @@ class Interface:
                                     self.transition_time[k] = self.interact_time
 
                             renpy.display.render.adjust_render_cache_times(self.frame_time, self.interact_time)
+                        elif transition_clocks:
+                            _rebase_transition(transition_clocks, self.transition_time, get_time() - self.frame_time)
 
                         frame += 1
                         renpy.config.frames += 1
@@ -3489,6 +3527,11 @@ class Interface:
                         renpy.game.interface.force_redraw = True
 
                     continue
+
+                if ev.type in (
+                    pygame.WINDOWDISPLAYCHANGED, pygame.DISPLAYCURRENTMODECHANGED, pygame.WINDOWRESIZED
+                ) and hasattr(renpy.display.draw, "update_refresh_rate"):
+                    renpy.display.draw.update_refresh_rate()
 
                 # Handle videoresize.
                 if ev.type == pygame.WINDOWRESIZED:

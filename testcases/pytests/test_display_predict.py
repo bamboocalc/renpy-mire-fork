@@ -101,20 +101,21 @@ def test_screen_node_pauses_only_when_yield_prediction(mocker, predicting, yield
 
 
 def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_until_expensive(mocker):
-    """prediction_task starts assimp.finish_predict before compiling shaders, and skips shader compiles when not expensive."""
+    """prediction_task starts assimp.finish_predict, exits instead of spinning when not expensive, and compiles when expensive."""
     events = []
     mocker.patch.object(renpy.display.render, "check_at_shutdown", create=True)
     mocker.patch.object(renpy.display.im.cache, "start_prediction")
     mocker.patch.object(predict, "predict_registered_shaders", return_value=iter(()))
     mocker.patch.object(predict, "predict_sleep", side_effect=lambda: iter((None,)))
     mocker.patch.object(renpy.gl2.assimp, "finish_predict", side_effect=lambda: events.append("assimp"))
-    shader_checks = iter([True, True, False])
-    mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: next(shader_checks))
-    mocker.patch.object(
-        renpy.gl2.gl2shadercache,
-        "preload_predicted_shader",
-        side_effect=lambda: events.append(("shader", renpy.game.interface.tasks_expensive)),
-    )
+    remaining_shaders = [1]
+    mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: remaining_shaders[0] > 0)
+
+    def compile_one():
+        remaining_shaders[0] -= 1
+        events.append(("shader", renpy.game.interface.tasks_expensive))
+
+    mocker.patch.object(renpy.gl2.gl2shadercache, "preload_predicted_shader", side_effect=compile_one)
     iface = SimpleNamespace(tasks_expensive=False)
     mocker.patch.object(renpy.game, "interface", iface)
     mocker.patch.object(renpy.display.screen, "predict_screen_task", return_value=iter(()))
@@ -129,10 +130,41 @@ def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_unt
     mocker.patch.object(renpy.store, "_game_menu_screen", None, create=True)
 
     task = predict.prediction_task(root)
-    assert next(task) is None
-    assert events == []
-    assert next(task) is None
+    assert list(task) == [None]
     assert events == ["assimp"]
+
     iface.tasks_expensive = True
-    list(task)
-    assert events == ["assimp", ("shader", True)]
+    list(predict.prediction_task(root))
+    assert events == ["assimp", "assimp", ("shader", True)]
+
+
+def test_run_tasks_drains_predicted_shaders_only_when_expensive(mocker):
+    """Interface.run_tasks compiles predicted shaders during expensive idle turns and never spins when not expensive."""
+    compiled = []
+    remaining = [2]
+    mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: remaining[0] > 0)
+
+    def compile_one():
+        remaining[0] -= 1
+        compiled.append(1)
+
+    mocker.patch.object(renpy.gl2.gl2shadercache, "preload_predicted_shader", side_effect=compile_one)
+    mocker.patch.object(renpy.asynctask, "run_for_ns", return_value=False)
+    mocker.patch.object(renpy.asynctask, "create_task", return_value=SimpleNamespace(done=lambda: True))
+    mocker.patch.object(renpy.display, "draw", SimpleNamespace(shader_cache=None), create=True)
+
+    iface = SimpleNamespace(
+        texture_task=None,
+        run_texture_task=lambda: iter(()),
+        tasks_expensive=True,
+        event_peek=lambda _peek=False: False,
+        force_prediction=False,
+        prediction_task=None,
+    )
+    renpy.display.core.Interface.run_tasks(iface, False)
+    assert compiled == []
+    assert remaining[0] == 2
+
+    renpy.display.core.Interface.run_tasks(iface, True)
+    assert compiled == [1, 1]
+    assert remaining[0] == 0

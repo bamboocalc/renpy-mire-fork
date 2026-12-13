@@ -218,7 +218,14 @@ class MultipleTransition(Transition):
             self.events = True
 
         if trans is not self.transitions[-1]:
-            renpy.display.render.render(self.transitions[-1], width, height, 0, 0)
+            incoming = renpy.display.render.render(self.transitions[-1], width, height, 0, 0)
+            if renpy.config.rebase_slow_draws and renpy.display.render.models and not renpy.display.predict.predicting:
+                key = _frozen_cache_key(width, height)
+                if getattr(self, "_warmed", None) != key:
+                    draw = renpy.display.draw
+                    draw.load_all_textures(incoming, renpy.display.matrix.MatrixStack([1, 0, 0, 1]))
+                    incoming.render_to_texture()
+                    self._warmed = key
 
         surf = renpy.display.render.render(trans, width, height, st, at)
         width, height = surf.get_size()

@@ -19,6 +19,7 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+import gc
 import os
 import io
 import sys
@@ -468,6 +469,8 @@ def bootstrap(renpy_base: str):
 
             except renpy.game.UtterRestartException:
                 # On an UtterRestart, reload Ren'Py.
+                if hasattr(gc, "unfreeze"):
+                    gc.unfreeze()
                 renpy.reload_all()
 
                 exit_status = None
@@ -489,6 +492,8 @@ def bootstrap(renpy_base: str):
         sys.exit(exit_status)
 
     finally:
+        if hasattr(gc, "unfreeze"):
+            gc.unfreeze()
         if "RENPY_SHUTDOWN_TRACE" in os.environ:
             enable_trace(int(os.environ["RENPY_SHUTDOWN_TRACE"]))
 

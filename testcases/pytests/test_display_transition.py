@@ -26,7 +26,37 @@ import pytest
 
 import renpy
 from renpy.display.render import Render
-from renpy.display.transition import Dissolve, ImageDissolve
+from renpy.display.transition import Dissolve, ImageDissolve, MultipleTransition
+
+
+def test_transition_stall_rebases_only_the_transition_and_its_timer():
+    """The transition and pause must finish together, leaving unrelated animation clocks alone."""
+    box = SimpleNamespace(start_times=[1.0, 2.0, 2.0], anim_times=[1.0, 2.0, 2.0])
+    clocks = [(box, 1), (box, 2)]
+    starts = {None: 2.0}
+    renpy.display.core._rebase_transition(clocks, starts, 0.08)
+    assert starts[None] == 2.0
+    renpy.display.core._rebase_transition(clocks, starts, 0.3)
+    assert starts[None] == 2.25
+    assert box.start_times == box.anim_times == [1.0, 2.25, 2.25]
+
+
+def test_multiple_transition_warms_once_per_target(mocker):
+    """A changing incoming render must not force another hidden draw on each outgoing frame."""
+    mocker.patch.object(renpy.config, "rebase_slow_draws", True)
+    mocker.patch.object(renpy.display.render, "models", True)
+    mocker.patch.object(renpy.game, "less_updates", False)
+    draw = mocker.patch.object(renpy.display, "draw")
+    incoming = mocker.Mock()
+    transition = MultipleTransition.__new__(MultipleTransition)
+    first = SimpleNamespace(delay=1.0)
+    transition.transitions = [first, SimpleNamespace(delay=1.0)]
+    mocker.patch.object(renpy.display.render, "render", side_effect=lambda d, *a: Render(80, 80) if d is first else incoming)
+    mocker.patch.object(renpy.display.render, "redraw")
+    for t in (0.0, 0.25, 0.5):
+        transition.render(80, 80, t, t)
+    draw.load_all_textures.assert_called_once()
+    incoming.render_to_texture.assert_called_once_with()
 
 
 class _CountingDisplayable(renpy.display.displayable.Displayable):

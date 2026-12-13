@@ -2282,6 +2282,14 @@ Transition Control
     images used by that interaction have loaded. (Yeah, it's a lousy
     name.)
 
+.. var:: config.rebase_slow_draws = False
+
+    If True, timed pauses start with the first drawn frame. During blocking
+    transitions, a draw taking more than 100 ms advances the transition and
+    its timer by only 50 ms. The model renderer also draws the final part
+    of a :func:`MultipleTransition` offscreen once to prepare its textures
+    and shaders. This may use more memory during the transition.
+
 .. var:: config.mipmap_dissolves = False
 
     The default value of the mipmap argument to :func:`Dissolve`,

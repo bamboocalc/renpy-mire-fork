@@ -551,6 +551,9 @@ def main():
         # Init the keymap.
         renpy.display.behavior.init_keymap()
 
+        if hasattr(gc, "unfreeze"):
+            gc.unfreeze()
+
         gc.collect(2)
 
         if gc.garbage:
@@ -558,6 +561,8 @@ def main():
 
         if renpy.config.manage_gc:
             gc.set_threshold(*renpy.config.gc_thresholds)
+            if hasattr(gc, "freeze"):
+                gc.freeze()
 
             gc_debug = int(os.environ.get("RENPY_GC_DEBUG", 0))
 

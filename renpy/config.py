@@ -225,6 +225,9 @@ focus_crossrange_penalty = 1024
 # start.
 load_before_transition = True
 
+# Keep blocking transitions and timed pauses from consuming time spent drawing a stalled frame.
+rebase_slow_draws = False
+
 # The keymap that is used to change keypresses and mouse events.
 keymap = {}
 
