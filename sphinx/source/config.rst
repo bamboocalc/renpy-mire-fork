@@ -1818,11 +1818,17 @@ Showing Images
 
     A mapping from GLB filenames to their lowercase SHA-256 hex digests. List
     static GLBs with embedded geometry after verifying that skipping vertex
-    deduplication and degenerate-face detection produces the same imported
-    geometry. Those passes are skipped when the file matches its digest.
-    Changed files use the standard import. This setting applies to
+    deduplication, vertex cache optimization and degenerate-face detection
+    produces the same imported geometry. Plain filenames apply to
     :class:`GLTFModel` with ``scene``, ``material``, and ``tangents`` all disabled.
-    Set it during init.
+
+    For static material or scene imports without generated tangents, use
+    ``(filename, "material")`` or ``(filename, "scene")`` keys respectively.
+    Only use these entries for files validated with the standard importer
+    and checked for identical geometry in that mode. Matching files reuse
+    the verified bytes and skip Assimp's validation. They retain vertex
+    deduplication and index ordering. Changed files use the standard import.
+    Set this mapping during init.
 
 .. var:: config.gltf_shadow_cache_size_mb = 64
 
@@ -1831,9 +1837,10 @@ Showing Images
     used maps are released when new maps exceed the budget. An atlas larger
     than the budget uses uncached rendering.
 
-    Accounting includes RGBA8 color and depth storage for retained faces and
-    atlases. It excludes driver overhead and targets still referenced by
-    active render trees, so it does not limit total GPU or peak frame memory.
+    Accounting includes storage for retained faces and atlases. Opaque
+    shadows retain only depth. It excludes driver overhead and targets
+    still referenced by active render trees, so it does not limit total GPU
+    or peak frame memory.
     Texture resets discard the cache. A scene can disable reuse independently
     with ``shadow_cache=False``.
 

@@ -22,6 +22,7 @@
 
 import base64
 import collections
+import hashlib
 import json
 import math
 import pickle
@@ -227,6 +228,26 @@ def test_distinct_models_import_in_parallel(model_cache, mocker):
         fb = pool.submit(b.load)
         assert fa.result(timeout=3) is not fb.result(timeout=3)
     assert set(model_cache) == {a.cache_key, b.cache_key}
+
+
+def test_preload_imports_distinct_models_concurrently(model_cache, material_model, mocker):
+    """Prediction uses the image workers, but each instance still gets its own preparation."""
+    entered = threading.Barrier(2, timeout=5)
+    models = [material_model(mode) for mode in ("mask", "opaque")]
+    filenames = {model.filename for model in models}
+
+    def loadable(filename):
+        if filename in filenames:
+            entered.wait()
+        return Path(filename).is_file()
+
+    assimp.predicted.update(models)
+    mocker.patch.object(renpy.loader, "loadable", side_effect=loadable)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+    assert set(model_cache) == {model.cache_key for model in models}
+    assert all(model.load().mesh_info for model in models)
 
 
 def test_failed_import_can_be_retried(model_cache, mocker):
@@ -515,6 +536,32 @@ def standard_model(material_model, tmp_path):
         return assimp.GLTFModel(filename.as_posix(), material=True, **kwargs)
 
     return create
+
+
+@pytest.mark.parametrize("mode", ["material", "scene"])
+def test_verified_glb_import_matches_standard_materials(standard_model, model_cache, mocker, mode):
+    model = standard_model(glb=True, scene=mode == "scene")
+    original = model.load()
+    model_cache.clear()
+    digest = hashlib.sha256(Path(model.filename).read_bytes()).hexdigest()
+    mocker.patch.object(renpy.config, "gltf_preprocessed_geometry", {(model.filename, mode): digest})
+    verified = model.load()
+    assert len(original.mesh_info) == len(verified.mesh_info) == 12
+    for before, after in zip(original.mesh_info, verified.mesh_info):
+        assert before.material_index == after.material_index
+        assert before.mesh.get_triangles() == after.mesh.get_triangles()
+        assert before.mesh.get_points() == after.mesh.get_points()
+        assert _native_attribute_rows(before.mesh) == _native_attribute_rows(after.mesh)
+
+
+def test_environment_signature_follows_image_and_filter_quality():
+    image = renpy.display.im.Image("overcast.hdr")
+    signature = assimp._environment_signature
+    original = signature(assimp._environment_model(image, "medium"))
+    assert original == signature(assimp._environment_model(renpy.display.im.Image("overcast.hdr"), "medium"))
+    assert original != signature(assimp._environment_model(image, "high"))
+    assert original != signature(assimp._environment_model(renpy.display.im.Image("sunny.hdr"), "medium"))
+    assert {original: "cached"}[signature(assimp._environment_model(image, "medium"))] == "cached"
 
 
 @pytest.mark.parametrize("glb", [False, True], ids=["gltf", "glb"])
@@ -1564,6 +1611,20 @@ def test_gltf_scene_predict_shaders_includes_peel_depth(mocker):
     inherited = scene.predict_shaders(("renpy.geometry",))
     assert ("renpy.gltf.peel_depth",) in predicted
     assert "renpy.gltf.peel_color" in inherited
+    assimp.GLTFModel("unread.glb", shader="renpy.gltf.pbr").predict_shaders(inherited)
+    assert ("renpy.gltf.peel_depth", "renpy.gltf.peel_full_coverage", "renpy.gltf.pbr") in predicted
+
+
+def test_scene_predicts_masked_and_unmasked_shaders_at_rest_and_in_motion(mocker):
+    """Both opaque and cutout meshes may be drawn with or without subpixel jitter."""
+    predicted = []
+    mocker.patch.object(renpy.gl2.gl2shadercache, "predict_shader", side_effect=predicted.append)
+    model = assimp.GLTFModel("unread.glb", shader="renpy.gltf.unlit")
+    scene = assimp.GLTFScene(model, msaa=4, alpha_to_coverage=True, resting_supersample=True)
+    model.predict_shaders(scene.predict_shaders(()))
+    combinations = {frozenset(parts) for parts in predicted if "renpy.gltf.unlit" in parts}
+    assert len(combinations) == 4
+    assert {"renpy.gltf.unlit", "renpy.gltf.sample_jitter", "renpy.gltf.alpha_to_coverage"} in combinations
 
 
 def test_preprocessed_geometry_true_clears_fast_flags_without_hash(mocker):

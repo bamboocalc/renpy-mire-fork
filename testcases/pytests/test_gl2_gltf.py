@@ -734,3 +734,23 @@ def test_gltf_light_rejects_near_zero_range_and_outer_cone(kind, kwargs):
     """Tiny positive range or outer_cone_angle near underflow is rejected before shader/CPU division."""
     with pytest.raises(ValueError):
         gltf.GLTFLight(kind, **kwargs)
+
+
+def test_empty_light_and_shadow_uniforms_fast_path():
+    """Empty lights and disabled shadows match full uniform shapes without inspecting meshes."""
+    lu = gltf.light_uniforms([], 0.001)
+    assert lu["u_gltf_light_count"] == 0
+    assert lu["u_gltf_meters_per_unit"] == 0.001
+    for key in ("u_gltf_light_positions", "u_gltf_light_directions", "u_gltf_light_colors", "u_gltf_light_cones"):
+        assert len(lu[key]) == gltf.MAX_LIGHTS
+        assert all(v == (0.0, 0.0, 0.0, 0.0) for v in lu[key])
+
+    plan = {}
+    atlas, su = gltf.shadow_uniforms([object()], [], 1024, 0.001, 0.001, False, False, plan=plan)
+    assert atlas.get_size() == (1, 1)
+    assert plan == {"jobs": [], "columns": 1, "rows": 1, "size": 1}
+    assert su["u_gltf_shadow_atlas"] == (1.0, 1.0, 1.0, 0.001)
+    assert len(su["u_gltf_shadow_matrices"]) == gltf.MAX_LIGHTS
+    assert len(su["u_gltf_shadow_data"]) == gltf.MAX_LIGHTS
+    assert len(su["u_gltf_cascade_matrices"]) == gltf.MAX_LIGHTS * 3
+    assert su["u_gltf_cascade_splits"] == (50000.0,) * 4

@@ -24,6 +24,7 @@
 import array
 import base64
 import bisect
+import io
 import itertools
 import json
 import math
@@ -154,9 +155,10 @@ def node_overrides(settings):
 class Accessors:
     """Validated animation and deformation streams, including interleaved and sparse accessors."""
 
-    def __init__(self, document, filename):
+    def __init__(self, document, filename, raw=None):
         self.document = document
         self.filename = filename
+        self.raw = raw
         self.buffers = {}
         self.accessors = {}
 
@@ -168,7 +170,7 @@ class Accessors:
             if uri is None:
                 if buffer_index != 0:
                     raise ValueError("Only the first GLB buffer can omit its URI.")
-                with renpy.loader.load(self.filename) as source:
+                with (renpy.loader.load(self.filename) if self.raw is None else io.BytesIO(self.raw)) as source:
                     header = source.read(12)
                     if len(header) != 12 or header[:4] != b"glTF":
                         raise ValueError("An animation buffer without a URI requires a GLB container.")
@@ -342,10 +344,10 @@ def material_import_document(document):
     return result
 
 
-def import_bytes(document, filename):
+def import_bytes(document, filename, raw=None):
     """Serialize an edited copy for Assimp; a GLB keeps its binary chunk instead of re-encoding it."""
     data = json.dumps(document, separators=(",", ":")).encode("utf-8")
-    with renpy.loader.load(filename) as f:
+    with (renpy.loader.load(filename) if raw is None else io.BytesIO(raw)) as f:
         header = f.read(20)
         if header[:4] != b"glTF":
             return data
@@ -497,7 +499,7 @@ def sample(channel, time):
 class Asset:
     """Shared import data. Pose maps are independent; unchanged matrices can share immutable bind-pose data."""
 
-    def __init__(self, document, filename):
+    def __init__(self, document, filename, raw=None):
         self.nodes = document.get("nodes", [])
         self.materials = document.get("materials", [])
         if not isinstance(self.nodes, list) or not isinstance(self.materials, list):
@@ -546,7 +548,7 @@ class Asset:
         for i in self.camera_nodes:
             index(self.nodes[i]["camera"], self.cameras, "camera")
         self.light_nodes = tuple(i for i in self.order if "KHR_lights_punctual" in self.nodes[i].get("extensions", {}))
-        reader = Accessors(document, filename)
+        reader = Accessors(document, filename, raw)
         self.meshes = document.get("meshes", [])
         self.geometries, self.morph_defaults, self.skins = {}, {}, {}
         for node_index in self.order:

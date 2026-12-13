@@ -26,6 +26,8 @@ import weakref
 import renpy
 
 MAX_LIGHTS = 8
+_EMPTY_LIGHT_ZEROS = ((0.0, 0.0, 0.0, 0.0),) * MAX_LIGHTS
+_EMPTY_SHADOW_CACHE = None
 
 
 def material_parts(uniforms):
@@ -171,7 +173,7 @@ def shadow_signature(record, transmission, *, colored=False):
     samplers = tuple((name, tuple(value) if isinstance(value, (list, tuple)) else value)
         for name, value in sorted(properties.items())
         if name.startswith(("texture_wrap", "texture_scaling")))
-    return (mesh, mesh.point_version, mesh.attribute_version, mesh.triangle_version, mesh.points, mesh.triangles,
+    return (weakref.ref(mesh), mesh.point_version, mesh.attribute_version, mesh.triangle_version, mesh.points, mesh.triangles,
         matrix_values(world), alpha, tuple(values), samplers)
 
 
@@ -499,6 +501,10 @@ def _casts_reveal_shadow(uniforms):
 
 def light_uniforms(lights, meters_per_unit):
     """Pack fixed-size arrays so every compiled shader sees the same validated light layout."""
+    if not lights:
+        return {"u_gltf_light_count": 0, "u_gltf_light_positions": _EMPTY_LIGHT_ZEROS,
+            "u_gltf_light_directions": _EMPTY_LIGHT_ZEROS, "u_gltf_light_colors": _EMPTY_LIGHT_ZEROS,
+            "u_gltf_light_cones": _EMPTY_LIGHT_ZEROS, "u_gltf_meters_per_unit": meters_per_unit}
     if len(lights) > MAX_LIGHTS:
         raise ValueError(f"GLTFScene supports at most {MAX_LIGHTS} lights, including its manual directional light.")
     positions, directions, colors, cones = [], [], [], []
@@ -624,15 +630,51 @@ def cascade_matrix(points, scene_points, direction, size, margin):
 def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transmission, cache=None, owner=None,
                     *, cascades=1, distance=50.0, plan=None):
     """Build one depth atlas: one tile per directional/spot light and six radial-depth tiles per point light."""
+    global _EMPTY_SHADOW_CACHE
     identity = renpy.display.render.IDENTITY
     Render = renpy.display.render.Render
     Matrix = renpy.display.matrix.Matrix
+
+    def target(width, height, category):
+        rv = Render(width, height)
+        rv.add_property("depth", True)
+        rv.add_property("gltf_pass", category)
+        rv.add_property("gltf_target", {"hdr": False, "depth_texture": True, "gltf_depth_only": True,
+            "gltf_depth_required": True, "mipmap": False, "drawable_resolution": False})
+        return rv
+
+    active = [entry for entry in lights if entry[0].cast_shadows and entry[0].intensity and any(entry[0].color)] if enabled and lights else ()
+    if not active:
+        if _EMPTY_SHADOW_CACHE is None:
+            _EMPTY_SHADOW_CACHE = (
+                tuple([identity] * MAX_LIGHTS),
+                tuple([(-1.0, 1.0, 0.0, 0.0)] * MAX_LIGHTS),
+                tuple([identity] * (MAX_LIGHTS * 3)),
+            )
+        matrices_t, data_t, cascade_t = _EMPTY_SHADOW_CACHE
+        limit_far = distance / meters_per_unit
+        output = {"u_gltf_shadow_matrices": matrices_t, "u_gltf_shadow_data": data_t,
+            "u_gltf_shadow_atlas": (1.0, 1.0, 1.0, float(bias)),
+            "u_gltf_cascade_matrices": cascade_t, "u_gltf_cascade_count": float(cascades),
+            "u_gltf_cascade_splits": (limit_far, limit_far, limit_far, limit_far),
+            "u_gltf_cascade_near": 0, "u_gltf_cascade_eye": (0, 0, 0), "u_gltf_cascade_forward": (0, 0, -1)}
+        if plan is not None:
+            plan.update(jobs=[], columns=1, rows=1, size=1)
+        if cache is not None:
+            dummy_owner = cache.owner(cache)
+            cached = cache.get(dummy_owner, "empty_shadow", (1, 1))
+            if cached is not None:
+                return cached, output
+            atlas = target(1, 1, "shadow")
+            atlas.add_property("gltf_shadow_store", (cache, (cache.epoch, dummy_owner, "empty_shadow", (1, 1))))
+            return atlas, output
+        return target(1, 1, "shadow"), output
+
     matrices = [identity] * MAX_LIGHTS
     data = [(-1.0, 1.0, 0.0, 0.0)] * MAX_LIGHTS
     cascade_matrices = [identity] * (MAX_LIGHTS * 3)
     cascade_eye, cascade_forward, limits, frusta = (0, 0, 0), (0, 0, -1), [0, distance / meters_per_unit], ()
     jobs = []
-    active = [entry for entry in lights if entry[0].cast_shadows and entry[0].intensity and any(entry[0].color)]
     # Bounds only place shadow cameras, so skip the per-mesh corner transforms when no light needs one.
     points = [point for record in meshes for point in mesh_corners(record)] if enabled and active else []
     count = sum(cascades if light.kind == "directional" else
@@ -709,17 +751,9 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
     if plan is not None:
         plan.update(jobs=jobs, columns=columns, rows=rows, size=tile_size)
 
-    def target(width, height, category):
-        rv = Render(width, height)
-        rv.add_property("depth", True)
-        rv.add_property("gltf_pass", category)
-        rv.add_property("gltf_target", {"hdr": False, "depth_texture": True,
-            "gltf_depth_required": True, "mipmap": False, "drawable_resolution": False})
-        return rv
-
     casters = [record for record in meshes if "u_material_base_color_uv0" in record[4]
         and record[4].get("u_material_gltf_alphamode", 0) < 1.5 and record[5].get("gltf_cast_shadows", True)
-        and _casts_reveal_shadow(record[4])]
+        and _casts_reveal_shadow(record[4])] if jobs else []
 
     def draw(target, records, job, viewport):
         matrix, position, far, radial = job
@@ -758,7 +792,8 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
             draw(atlas, casters, job, viewport)
         return atlas, output
 
-    owner = cache.owner(owner)
+    # Rebuilt scene wrappers can share the imported mesh. The full signature still checks all casters.
+    owner = cache.owner(casters[0][0].mesh if casters else owner)
     prepared = []
     signatures = []
     caster_keys = [(record, shadow_signature(record, transmission)) for record in casters]

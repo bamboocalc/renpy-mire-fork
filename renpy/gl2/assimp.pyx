@@ -25,6 +25,7 @@ import base64
 import collections
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -185,9 +186,9 @@ def _local_file(filename):
     return unquote(filename)
 
 
-def _material_document(filename):
+def _material_document(filename, data=None):
     """Read only the JSON chunk of a GLB; geometry and images remain Assimp's responsibility."""
-    with renpy.loader.load(filename) as f:
+    with (renpy.loader.load(filename) if data is None else io.BytesIO(data)) as f:
         header = f.read(12)
         if header[:4] == b"glTF":
             if len(header) != 12:
@@ -1112,9 +1113,20 @@ cdef class Loader:
         self.tangents = tangents
         self.material_alpha = material_alpha
         self.material = material
-        self.document = _material_document(filename) if material else { }
+        # A digest verified for a plain model does not establish material or scene parity.
+        verified = False
+        raw = None
+        if material and not tangents and filename.lower().endswith(".glb"):
+            cfg = renpy.config.gltf_preprocessed_geometry
+            if isinstance(cfg, dict):
+                expected = cfg.get((filename, "scene" if scene else "material"))
+                if isinstance(expected, str):
+                    with renpy.loader.load(filename) as source:
+                        raw = source.read()
+                    verified = hashlib.sha256(raw).hexdigest() == expected
+        self.document = _material_document(filename, raw) if material else { }
         if scene:
-            model_data.asset = renpy.gl2.gltfscene.Asset(self.document, filename)
+            model_data.asset = renpy.gl2.gltfscene.Asset(self.document, filename, raw)
             model_data.scene_memory_size = model_data.asset.memory_size()
             model_data.memory_size += model_data.scene_memory_size
             if renpy.config.developer:
@@ -1150,17 +1162,20 @@ cdef class Loader:
         # Assimp numbers only referenced materials, in first-use order; distinct names map them back.
         materials = self.document.get("materials", [ ])
         names = [m.get("name") for m in materials]
-        self.import_data = None
+        self.import_data = raw
         # aiString holds 1023 bytes, so longer names come back truncated.
         if geometry or not (all(type(n) is str and n and len(n.encode()) < 1024 for n in names) and len(set(names)) == len(names)):
             document = renpy.gl2.gltfscene.material_import_document(self.document) if geometry else dict(self.document)
             if materials:
                 names = [str(i) for i in range(len(materials))]
                 document["materials"] = [dict(m, name=n) for m, n in zip(materials, names)]
-            self.import_data = renpy.gl2.gltfscene.import_bytes(document, filename)
+            self.import_data = renpy.gl2.gltfscene.import_bytes(document, filename, raw)
 
         try:
-            if not (scene or material or tangents) and filename.lower().endswith(".glb"):
+            if verified and not geometry:
+                # Material imports can still need vertex welding and index reordering.
+                flags &= ~aiProcess_ValidateDataStructure
+            elif not (scene or material or tangents) and filename.lower().endswith(".glb"):
                 cfg = renpy.config.gltf_preprocessed_geometry
                 if cfg is True:
                     expected = True
@@ -2491,7 +2506,16 @@ class GLTFModel(Displayable):
         parents = [shaders]
         if "renpy.gltf.peel_color" in shaders:
             base = tuple(part for part in shaders if part != "renpy.gltf.peel_color")
-            parents.extend((base, base + ("renpy.gltf.peel_depth",)))
+            depth = base + ("renpy.gltf.peel_depth",)
+            parents.extend((base, depth, depth + ("renpy.gltf.peel_full_coverage",)))
+        if "renpy.gltf.sample_jitter" in shaders:
+            parents.append(tuple(part for part in shaders if part != "renpy.gltf.sample_jitter"))
+        if "renpy.gltf.alpha_to_coverage" in shaders:
+            plain = [tuple(part for part in p if part != "renpy.gltf.alpha_to_coverage") for p in parents]
+            if "renpy.alpha" in shaders or not {"renpy.gltf.pbr", "renpy.gltf.unlit"}.intersection(self.shaders):
+                parents = plain
+            else:
+                parents.extend(plain)
         for parent in parents:
             for variant in variants:
                 renpy.gl2.gl2shadercache.predict_shader(parent + variant)
@@ -2705,12 +2729,17 @@ class _EnvironmentLookup(Displayable):
         return rv
 
 
+def _environment_signature(model):
+    return (model.size, tuple(model.uniforms.items()), model.textures[0].displayable)
+
+
 def _environment_render(model, st, at, shared_lookup=False):
     """Retain GPU results on the renderer, never Render objects or native textures on saved scenes."""
     cache = renpy.display.draw.texture_loader.environment_cache
-    owner = cache.owner(model)
-    signature = (model.size, tuple(model.uniforms.items()), model.textures[0].displayable)
-    cached = cache.get(owner, "filtered", signature)
+    owner = cache.owner(cache)
+    signature = _environment_signature(model)
+    slot = ("filtered", signature)
+    cached = cache.get(owner, slot, signature)
     if cached is not None:
         return cached
     rv = Render(*model.size)
@@ -2740,7 +2769,7 @@ def _environment_render(model, st, at, shared_lookup=False):
     else:
         rv.blit(renpy.display.render.render(model, *model.size, st, at), (0, 0))
     rv.add_property("gltf_target", {"hdr": True, "mipmap": False, "drawable_resolution": False})
-    rv.add_property("gltf_target_store", (cache, (cache.epoch, owner, "filtered", signature)))
+    rv.add_property("gltf_target_store", (cache, (cache.epoch, owner, ("filtered", signature), signature)))
     return rv
 
 
@@ -3259,17 +3288,16 @@ class GLTFScene(Displayable):
                     renpy.display.im.Null("#000"), self.environment_quality)
             if self.reflection_probes:
                 cache = renpy.display.draw.texture_loader.environment_cache
-                # Copies of the scene share their environment models and can use the same atlas.
-                owner = cache.owner(model)
-                signature = (tuple(cache.owner(i) for i in self.reflection_models), self.environment_quality)
-                environment = cache.get(owner, "atlas", signature)
+                owner = cache.owner(cache)
+                signature = tuple(_environment_signature(i) for i in (model,) + self.reflection_models)
+                environment = cache.get(owner, ("atlas", signature), signature)
                 if environment is None:
                     maps = [_environment_render(i, st, at, shared_lookup=True) for i in (model,) + self.reflection_models]
                     environment = Render(model.size[0] * len(maps), model.size[1])
                     for i, image in enumerate(maps):
                         environment.blit(image, (model.size[0] * i, 0))
                     environment.add_property("gltf_target", {"hdr": True, "mipmap": False, "drawable_resolution": False})
-                    environment.add_property("gltf_target_store", (cache, (cache.epoch, owner, "atlas", signature)))
+                    environment.add_property("gltf_target_store", (cache, (cache.epoch, owner, ("atlas", signature), signature)))
             else:
                 environment = _environment_render(model, st, at)
         else:
@@ -3394,6 +3422,11 @@ class GLTFScene(Displayable):
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.peel_depth",))
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.depth_copy",))
             inherited += ("renpy.gltf.peel_color",)
+        else:
+            if self.msaa and self.alpha_to_coverage:
+                inherited += ("renpy.gltf.alpha_to_coverage",)
+            if self.resting_supersample and not self.refraction_margin:
+                inherited += ("renpy.gltf.sample_jitter",)
         if self.refraction_margin:
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.coverage",))
         return inherited
@@ -3583,6 +3616,17 @@ def preload():
                 break
             retained -= cache[i].memory_size
             del cache[i]
+
+    # Only submit distinct, uncached imports. Texture override preparation stays on the preload thread.
+    if len(active) > 1 and loader is None:
+        with cache_lock:
+            missing = {i.cache_key: i for i in active if type(i) is GLTFModel
+                and i.cache_key not in cache and i.cache_key not in loading}
+        if len(missing) > 1:
+            pool = renpy.display.im.cache.get_decode_pool()
+            if pool is not None:
+                for _ in pool.map(GLTFModel.load, missing.values()):
+                    pass
 
     for i in active:
         # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
