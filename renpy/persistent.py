@@ -445,13 +445,13 @@ def check_update_task(*, background=True):
         renpy.exports.restart_interaction()
 
 
-def update(force_save=False):
+def update(force_save=False, *, background=False):
     """
     Loads the persistent data from persistent files that are newer than
     persistent_mtime, and merges it into the persistent object.
     """
 
-    renpy.asynctask.run_sync(update_task(force_save, background=False))
+    renpy.asynctask.run_sync(update_task(force_save, background=background))
 
 
 def update_task(force_save=False, *, background=True):

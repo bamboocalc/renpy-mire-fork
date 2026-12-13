@@ -69,6 +69,7 @@ class Curve:
         self.order = order
         self.generator = generator
         self.oid = oid
+        self._g_table: tuple[tuple[tuple[int, int] | None, ...], ...] | None = None
 
     def __repr__(self) -> str:
         return f"<Curve {self.name}>"
@@ -167,6 +168,102 @@ def _add_jacobian(curve: Curve, X1, Y1, Z1, X2, Y2, Z2):
     return (X3, Y3, Z3)
 
 
+def _add_mixed_jacobian(curve: Curve, X1, Y1, Z1, x2, y2):
+    if Z1 == 0:
+        return (x2, y2, 1)
+    p = curve.p
+    Z1_sq = (Z1 * Z1) % p
+    U2 = (x2 * Z1_sq) % p
+    S2 = (y2 * Z1 * Z1_sq) % p
+    if X1 == U2:
+        if Y1 != S2:
+            return _INFINITY
+        return _double_jacobian(curve, X1, Y1, Z1)
+    H = (U2 - X1) % p
+    R = (S2 - Y1) % p
+    H_sq = (H * H) % p
+    H_cu = (H * H_sq) % p
+    U1_H_sq = (X1 * H_sq) % p
+    X3 = (R * R - H_cu - 2 * U1_H_sq) % p
+    Y3 = (R * (U1_H_sq - X3) - Y1 * H_cu) % p
+    Z3 = (H * Z1) % p
+    return (X3, Y3, Z3)
+
+
+def _build_generator_table(curve: Curve):
+    p = curve.p
+    gx, gy = curve.generator
+    base = (gx, gy, 1)
+    jacobian_rows = []
+    zs = []
+    for _ in range(64):
+        row = [base]
+        pt = base
+        for _d in range(2, 16):
+            pt = _add_jacobian(curve, pt[0], pt[1], pt[2], base[0], base[1], base[2])
+            row.append(pt)
+        jacobian_rows.append(row)
+        for _, _, z in row:
+            if z != 0:
+                zs.append(z)
+        for _b in range(4):
+            base = _double_jacobian(curve, base[0], base[1], base[2])
+
+    # Batch-invert all window Z coordinates with a single modular inverse.
+    if zs:
+        prefixes = []
+        acc = 1
+        for z in zs:
+            prefixes.append(acc)
+            acc = (acc * z) % p
+        inv_acc = pow(acc, -1, p)
+        invs = [0] * len(zs)
+        for i in range(len(zs) - 1, -1, -1):
+            invs[i] = (inv_acc * prefixes[i]) % p
+            inv_acc = (inv_acc * zs[i]) % p
+    else:
+        invs = []
+
+    inv_idx = 0
+    table = []
+    for row in jacobian_rows:
+        entries = [None]
+        for x, y, z in row:
+            if z == 0:
+                entries.append(None)
+            else:
+                inv_z = invs[inv_idx]
+                inv_idx += 1
+                inv_z2 = (inv_z * inv_z) % p
+                inv_z3 = (inv_z * inv_z2) % p
+                entries.append(((x * inv_z2) % p, (y * inv_z3) % p))
+        table.append(tuple(entries))
+    return tuple(table)
+
+
+def _mul_g_jacobian(curve: Curve, k: int):
+    if k <= 0:
+        return _INFINITY
+    if k.bit_length() > 256:
+        gx, gy = curve.generator
+        return _mul_jacobian(curve, k, gx, gy, 1)
+    table = curve._g_table
+    if table is None:
+        table = _build_generator_table(curve)
+        curve._g_table = table
+    R = _INFINITY
+    w = 0
+    while k > 0:
+        digit = k & 0xF
+        if digit:
+            pt = table[w][digit]
+            if pt is not None:
+                R = _add_mixed_jacobian(curve, R[0], R[1], R[2], pt[0], pt[1])
+        k >>= 4
+        w += 1
+    return R
+
+
 def _mul_jacobian(curve: Curve, k, X, Y, Z):
     R = _INFINITY
     P = (X, Y, Z)
@@ -189,8 +286,7 @@ def _to_affine(curve: Curve, X: int, Y: int, Z: int) -> tuple[int, int] | None:
 
 
 def _point_mul_g(curve: Curve, k: int) -> tuple[int, int]:
-    gx, gy = curve.generator
-    P_jac = _mul_jacobian(curve, k, gx, gy, 1)
+    P_jac = _mul_g_jacobian(curve, k)
     aff = _to_affine(curve, P_jac[0], P_jac[1], P_jac[2])
     if aff is None:
         raise ValueError("Point multiplied to infinity")
@@ -601,7 +697,6 @@ class SigningKey(object):
 
         curve = self.curve
         n = curve.order
-        gx, gy = curve.generator
 
         h = hashfunc(data).digest()
         z = _digest_to_int(curve, h)
@@ -619,7 +714,7 @@ class SigningKey(object):
                     raise ValueError("Specified nonce k is out of range")
                 continue
 
-            P_jac = _mul_jacobian(curve, nonce, gx, gy, 1)
+            P_jac = _mul_g_jacobian(curve, nonce)
             aff = _to_affine(curve, P_jac[0], P_jac[1], P_jac[2])
             if aff is None:
                 continue

@@ -647,6 +647,18 @@ def _redraw_deadline(redraw_time, earliest_redraw_time, frame_requested):
     return None
 
 
+def _encode_screenshot(raw_surf, scale, precompress):
+    """Scale, PNG-encode, and optionally pre-zip a freshly captured screenshot off the main thread."""
+    surf = renpy.display.scale.smoothscale(raw_surf, scale)
+    with io.BytesIO() as sio:
+        renpy.display.module.save_png(surf, sio, 0)
+        png = sio.getvalue()
+    screenshot_zip = None
+    if precompress and png:
+        screenshot_zip = renpy.loadsave._compress_screenshot(png)
+    return surf, png, screenshot_zip
+
+
 class Interface:
     """
     This represents the user interface that interacts with the user.
@@ -700,8 +712,11 @@ class Interface:
 
     def __init__(self):
         # PNG data and the surface for the current file screenshot.
-        self.screenshot = None
-        self.screenshot_surface = None
+        self._screenshot = None
+        self._screenshot_surface = None
+        self._screenshot_zip = None
+        self._pending_screenshot = None
+        self._bg_pool = None
         self.tasks_expensive = True
 
         self.old_scene = {}
@@ -1457,6 +1472,48 @@ class Interface:
             self.after_first_frame()
             self.first_frame = False
 
+    def _get_bg_pool(self):
+        if self._bg_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._bg_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="renpy-save")
+        return self._bg_pool
+
+    def _finish_screenshot(self):
+        fut = self._pending_screenshot
+        if fut is None:
+            return
+        self._pending_screenshot = None
+        surf, png, screenshot_zip = fut.result()
+        renpy.display.render.mutated_surface(surf)
+        self._screenshot_surface = surf
+        self._screenshot = png
+        self._screenshot_zip = screenshot_zip
+
+    @property
+    def screenshot(self):
+        if self._pending_screenshot is not None:
+            self._finish_screenshot()
+        return self._screenshot
+
+    @screenshot.setter
+    def screenshot(self, value):
+        self._pending_screenshot = None
+        self._screenshot_zip = None
+        self._screenshot = value
+
+    @property
+    def screenshot_surface(self):
+        if self._pending_screenshot is not None:
+            self._finish_screenshot()
+        return self._screenshot_surface
+
+    @screenshot_surface.setter
+    def screenshot_surface(self, value):
+        self._pending_screenshot = None
+        self._screenshot_zip = None
+        self._screenshot_surface = value
+
     def take_screenshot(self, scale, background=False, keep_existing=False):
         """
         This takes a screenshot of the current screen, and stores it so
@@ -1470,9 +1527,11 @@ class Interface:
             If true, the existing screenshot is kept.
         """
 
-        if self.screenshot and keep_existing:
+        if (self._pending_screenshot is not None or self._screenshot) and keep_existing:
             return
 
+        self._pending_screenshot = None
+        self._screenshot_zip = None
         self.clear_screenshot = False
 
         # Do nothing before the first interaction.
@@ -1490,17 +1549,29 @@ class Interface:
             self.bgscreenshot_surface = None
 
         else:
-            surf = renpy.display.draw.screenshot(self.surftree)
+            raw_surf = renpy.display.draw.screenshot(self.surftree)
+            if not renpy.emscripten:
+                precompress = renpy.config.save_compression_level == 1
+                try:
+                    self._pending_screenshot = self._get_bg_pool().submit(
+                        _encode_screenshot, raw_surf, scale, precompress
+                    )
+                    self._screenshot = None
+                    self._screenshot_surface = None
+                    return
+                except RuntimeError:
+                    pass
+            surf = raw_surf
 
         surf = renpy.display.scale.smoothscale(surf, scale)
 
         renpy.display.render.mutated_surface(surf)
 
-        self.screenshot_surface = surf
+        self._screenshot_surface = surf
 
         with io.BytesIO() as sio:
             renpy.display.module.save_png(surf, sio, 0)
-            self.screenshot = sio.getvalue()
+            self._screenshot = sio.getvalue()
 
     def check_background_screenshot(self):
         """
@@ -1538,8 +1609,10 @@ class Interface:
         This deallocates the saved screenshot.
         """
 
-        self.screenshot = None
-        self.screenshot_surface = None
+        self._pending_screenshot = None
+        self._screenshot_zip = None
+        self._screenshot = None
+        self._screenshot_surface = None
 
     def save_screenshot(self, filename):
         """
@@ -3813,6 +3886,15 @@ class Interface:
         """
 
         self.check_background_screenshot()
+        if self._pending_screenshot is not None:
+            try:
+                self._finish_screenshot()
+            except Exception:
+                self._pending_screenshot = None
+        pool = self._bg_pool
+        if pool is not None:
+            self._bg_pool = None
+            pool.shutdown(wait=False)
 
     def exec_js_cmd(self):
         """

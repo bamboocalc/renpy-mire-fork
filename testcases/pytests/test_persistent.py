@@ -411,3 +411,17 @@ def test_failed_multipersistent_write_keeps_existing_file(mocker, multipersisten
 
     assert path.read_bytes() == b"previous data"
     assert loads(path.with_name("multi.new").read_bytes()).value == 1
+
+
+def test_background_update_queues_without_blocking(mocker, location, encoding):
+    """update(background=True) uses background writes and only advances persistent_mtime when complete."""
+    future = Future()
+    save = mocker.patch.object(location, "save_persistent", return_value=future)
+
+    assert persistent.update(background=True) is None
+
+    save.assert_called_once_with(b"zipsig", background=True)
+    assert persistent.persistent_mtime == 0
+
+    future.set_result(12)
+    assert persistent.persistent_mtime == 12

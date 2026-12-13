@@ -586,3 +586,22 @@ def test_file_location_recovers_interrupted_repair_before_creating_directory(tmp
     assert (directory / "persistent").read_bytes() == b"data"
     assert location.active
     assert sorted(os.listdir(parent)) == ["saves"]
+
+
+def test_file_location_save_updates_mtime_without_scanning(mocker, location, tmp_path):
+    """FileLocation.save() updates mtimes and clears the slot cache without rescanning the directory."""
+    scan = mocker.patch.object(location, "scan", side_effect=AssertionError("unexpected scan"))
+    clear_slot = mocker.patch.object(renpy.loadsave, "clear_slot")
+    mocker.patch.object(savelocation, "syncfs")
+
+    def write(filename):
+        with open(filename, "wb") as f:
+            f.write(b"slotdata")
+
+    record = SimpleNamespace(write_file=write)
+    location.save("1-1", record)
+
+    scan.assert_not_called()
+    clear_slot.assert_called_once_with("1-1")
+    assert location.list() == ["1-1"]
+    assert location.mtime("1-1") == os.path.getmtime(location.filename("1-1"))

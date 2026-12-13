@@ -553,6 +553,9 @@ python_callbacks = []
 # If true, we dump information about a save upon save.
 save_dump = False
 
+# Use the default deflate level unless a game opts into faster or smaller saves.
+save_compression_level = None
+
 # Same as save_dump, but only triggers when the save fails.
 failed_save_dump = True
 

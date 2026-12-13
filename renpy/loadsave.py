@@ -153,6 +153,14 @@ def safe_rename(from_filename, to_filename, keep_from=False):
         raise
 
 
+def _compress_screenshot(screenshot):
+    # Only immutable PNG bytes cross threads. The main thread still signs and commits the save.
+    with io.BytesIO() as buffer:
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("screenshot.png", screenshot)
+        return buffer.getvalue()
+
+
 class SaveRecord(object):
     """
     This is passed to the save locations. It contains the information that
@@ -167,6 +175,9 @@ class SaveRecord(object):
         self.log = log
 
         self.first_filename = None
+        self.screenshot_zip = None
+        self.signature_future = None
+        self._signature = None
 
     def write_file(self, filename):
         """
@@ -186,10 +197,23 @@ class SaveRecord(object):
                 safe_rename(filename_new, filename)
                 return
 
-        with zipfile.ZipFile(filename_new, "w", zipfile.ZIP_DEFLATED) as zf:
+        with open(filename_new, "w+b") as f:
+            if self.screenshot_zip is not None:
+                f.write(self.screenshot_zip)
+            self._write_archive(f)
+
+        safe_rename(filename_new, filename)
+
+        self.first_filename = filename
+
+    def _write_archive(self, f):
+        level = renpy.config.save_compression_level
+        mode = "a" if self.screenshot_zip is not None else "w"
+        with zipfile.ZipFile(f, mode, zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
             # Screenshot.
-            if self.screenshot is not None:
-                zf.writestr("screenshot.png", self.screenshot)
+            if self.screenshot is not None and self.screenshot_zip is None:
+                ss_type = zipfile.ZIP_STORED if level == 1 else zipfile.ZIP_DEFLATED
+                zf.writestr("screenshot.png", self.screenshot, compress_type=ss_type)
 
             # Extra info.
             zf.writestr("extra_info", self.extra_info.encode("utf-8"))
@@ -203,12 +227,13 @@ class SaveRecord(object):
             # The actual game.
             zf.writestr("log", self.log)
 
-            # The signatures.
-            zf.writestr("signatures", renpy.savetoken.sign_data(self.log))
-
-        safe_rename(filename_new, filename)
-
-        self.first_filename = filename
+            # The signatures (written after log deflate so any background signer overlaps).
+            if self._signature is None:
+                if self.signature_future is not None:
+                    self._signature = self.signature_future.result()
+                else:
+                    self._signature = renpy.savetoken.sign_data(self.log)
+            zf.writestr("signatures", self._signature)
 
 
 def save(slotname, extra_info="", mutate_flag=False, include_screenshot=True, extra_json=None):
@@ -244,11 +269,45 @@ def save(slotname, extra_info="", mutate_flag=False, include_screenshot=True, ex
     if not renpy.config.save:
         return
 
+    if include_screenshot and not mutate_flag and renpy.config.save_compression_level == 1 and not renpy.emscripten:
+        iface = renpy.game.interface
+        pending_ss = getattr(iface, "_pending_screenshot", None)
+        if pending_ss is not None:
+            return _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, pending_ss=pending_ss)
+        screenshot = getattr(iface, "screenshot", None)
+        if isinstance(screenshot, bytes) and len(screenshot) >= 256 * 1024:
+            get_pool = getattr(iface, "_get_bg_pool", None)
+            if get_pool is not None:
+                try:
+                    preview = get_pool().submit(_compress_screenshot, screenshot)
+                except RuntimeError:
+                    pass  # No worker available. Write the screenshot inline.
+                else:
+                    return _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, screenshot, preview)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    try:
+                        preview = pool.submit(_compress_screenshot, screenshot)
+                    except RuntimeError:
+                        pass  # No worker available. Write the screenshot inline.
+                    else:
+                        return _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, screenshot, preview)
+
+    return _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json)
+
+
+def _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, original=None, preview=None, pending_ss=None):
+    # Yield once so an off-thread screenshot encode enters C/nogil scaling before persistent update and freeze run.
+    if pending_ss is not None and not pending_ss.done():
+        time.sleep(0)
+
     # Update persistent file, if needed. This is for the web and mobile
     # platforms, to make sure the persistent file is updated whenever the
     # game is saved. (But not auto-saved, for performance reasons.)
     if not mutate_flag:
-        renpy.persistent.update()
+        renpy.persistent.update(background=not (renpy.emscripten or renpy.mobile))
 
     if mutate_flag:
         renpy.revertable.mutate_flag = False
@@ -283,8 +342,27 @@ def save(slotname, extra_info="", mutate_flag=False, include_screenshot=True, ex
     if mutate_flag and renpy.revertable.mutate_flag:
         raise SaveAbort()
 
+    log_bytes = logf.getvalue()
+    iface = renpy.game.interface
+    signature_future = None
+    if not mutate_flag and not renpy.emscripten and renpy.savetoken.signing_keys:
+        get_pool = getattr(iface, "_get_bg_pool", None)
+        if get_pool is not None:
+            try:
+                signature_future = get_pool().submit(renpy.savetoken.sign_data, log_bytes)
+            except RuntimeError:
+                pass
+
+    screenshot_zip = None
     if include_screenshot:
-        screenshot = renpy.game.interface.get_screenshot()
+        screenshot = iface.get_screenshot()
+        if pending_ss is not None:
+            # _screenshot_zip was populated while finishing the async screenshot encode.
+            cached_ss = getattr(iface, "_screenshot", None)
+            if screenshot is cached_ss:
+                screenshot_zip = getattr(iface, "_screenshot_zip", None)
+        elif preview is not None and screenshot is original:
+            screenshot_zip = preview.result()
     else:
         screenshot = None
 
@@ -304,10 +382,11 @@ def save(slotname, extra_info="", mutate_flag=False, include_screenshot=True, ex
 
     json = json_dumps(json)
 
-    sr = SaveRecord(screenshot, extra_info, json, logf.getvalue())
+    sr = SaveRecord(screenshot, extra_info, json, log_bytes)
+    sr.signature_future = signature_future
+    if screenshot_zip is not None:
+        sr.screenshot_zip = screenshot_zip
     location.save(slotname, sr)
-
-    location.scan()
     clear_slot(slotname)
 
     # Save callbacks may do I/O (cloud sync, telemetry); a callback

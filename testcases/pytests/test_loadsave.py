@@ -28,6 +28,8 @@ to do, and files moved aside to make room must never be restored or left behind.
 
 import os
 import stat
+import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,6 +96,68 @@ def test_transient_refusal_without_destination_succeeds(mocker, tmp_path):
 
     assert new.read_bytes() == b"new save"
     assert [path.name for path in tmp_path.iterdir()] == ["save"]
+
+
+@pytest.mark.parametrize("level", [None, 1])
+def test_save_compression_preserves_signed_log_and_screenshot(mocker, tmp_path, level):
+    """Fast saves keep the original signed payload and screenshot in a normal zip file."""
+    mocker.patch.object(renpy.config, "save_compression_level", level)
+    sign = mocker.patch.object(renpy.savetoken, "sign_data", return_value=b"sig")
+    filename = tmp_path / "save"
+    record = SaveRecord(b"thumbnail", "", "{}", b"log" * 3000)
+    record.write_file(str(filename))
+    sign.assert_called_once_with(record.log)
+    with zipfile.ZipFile(filename) as save:
+        assert save.read("log") == record.log
+        assert save.read("screenshot.png") == record.screenshot
+        assert save.read("signatures") == b"sig"
+
+
+@pytest.mark.parametrize("case", ["normal", "changed", "no_worker", "failed"])
+def test_large_preview_uses_screenshot_current_at_save(mocker, tmp_path, case):
+    """A screenshot changed during preparation must replace the precompressed one."""
+    original = b"preview" * 50000
+    current = b"replacement" if case == "changed" else original
+    interface = SimpleNamespace(screenshot=original, get_screenshot=lambda: current)
+    mocker.patch.object(renpy.game, "interface", interface)
+    mocker.patch.object(renpy.game, "log", SimpleNamespace(freeze=lambda wait: {}))
+    mocker.patch.object(renpy.persistent, "update")
+    mocker.patch.object(renpy.config, "save", True)
+    mocker.patch.object(renpy.config, "save_compression_level", 1)
+    mocker.patch.object(renpy.config, "save_callbacks", [], create=True)
+    mocker.patch.object(renpy.config, "save_json_callbacks", [])
+    mocker.patch.object(renpy.exports, "get_game_runtime", return_value=0)
+    mocker.patch.object(renpy.loadsave, "dump", side_effect=lambda data, f: f.write(b"checkpoint"))
+    mocker.patch.object(renpy.loadsave, "clear_slot")
+    mocker.patch.object(renpy.savetoken, "sign_data", return_value=b"signature")
+    filename = tmp_path / "save"
+    location = SimpleNamespace(save=lambda slot, record: record.write_file(str(filename)), scan=lambda: None)
+    mocker.patch.object(renpy.loadsave, "location", location)
+
+    if case == "failed":
+        filename.write_bytes(b"old save")
+        mocker.patch.object(renpy.loadsave, "_compress_screenshot", side_effect=OSError("preview failed"))
+        with pytest.raises(OSError, match="preview failed"):
+            renpy.loadsave.save("slot")
+        assert filename.read_bytes() == b"old save"
+        return
+
+    preview = mocker.spy(renpy.loadsave, "_compress_screenshot")
+    if case == "no_worker":
+        mocker.patch("concurrent.futures.ThreadPoolExecutor.submit", side_effect=RuntimeError("no worker"))
+    renpy.loadsave.save("slot", extra_info="timeline")
+
+    if case == "no_worker":
+        preview.assert_not_called()
+    else:
+        preview.assert_called_once_with(original)
+    with zipfile.ZipFile(filename) as save:
+        assert save.testzip() is None
+        assert save.namelist().count("screenshot.png") == 1
+        assert save.read("screenshot.png") == current
+        assert save.read("log") == b"checkpoint"
+        assert save.read("signatures") == b"signature"
+        assert save.read("extra_info") == b"timeline"
 
 
 def test_failed_save_record_does_not_record_success_or_leave_temporary_file(mocker, tmp_path):
@@ -398,3 +462,88 @@ def test_renpy_safe_rename_is_public():
     """Games and common scripts such as JSONDB reach this function as renpy.safe_rename."""
 
     assert renpy.exports.safe_rename is safe_rename
+
+
+def test_async_screenshot_and_signature_future_save(mocker, tmp_path):
+    """Async screenshot encode and SaveRecord.signature_future finish cleanly and preserve zip contents."""
+    from concurrent.futures import Future
+
+    from renpy.display.core import Interface
+
+    iface = Interface()
+    iface.started = True
+    iface.surftree = object()
+    raw_surf = object()
+    scaled_surf = object()
+    png_bytes = b"PNGDATA" * 40000
+
+    mutated = []
+    mocker.patch.object(renpy.display, "draw", SimpleNamespace(screenshot=lambda tree: raw_surf))
+    mocker.patch.object(renpy.display.scale, "smoothscale", return_value=scaled_surf)
+    mocker.patch.object(renpy.display.module, "save_png", side_effect=lambda surf, sio, comp: sio.write(png_bytes))
+    mocker.patch.object(renpy.display.render, "mutated_surface", side_effect=mutated.append)
+    mocker.patch.object(renpy.savetoken, "sign_data", return_value=b"async-sig")
+    mocker.patch.object(renpy.config, "save_compression_level", 1)
+
+    iface.take_screenshot((320, 180))
+    assert iface._pending_screenshot is not None
+    assert mutated == []
+
+    # Reading screenshot finishes the future and calls mutated_surface on the main thread.
+    assert iface.screenshot == png_bytes
+    assert iface.screenshot_surface is scaled_surf
+    assert iface._screenshot_zip is not None
+    assert mutated == [scaled_surf]
+
+    sig_future = Future()
+    sig_future.set_result(b"future-sig")
+    record = SaveRecord(png_bytes, "info", "{}", b"save-log")
+    record.screenshot_zip = iface._screenshot_zip
+    record.signature_future = sig_future
+    filename = tmp_path / "async.save"
+    record.write_file(str(filename))
+
+    with zipfile.ZipFile(filename) as archive:
+        assert archive.testzip() is None
+        assert archive.read("screenshot.png") == png_bytes
+        assert archive.read("log") == b"save-log"
+        assert archive.read("signatures") == b"future-sig"
+
+    png_bytes = b"PNGDATA"
+    scaled_small = object()
+    mocker.patch.object(renpy.display.scale, "smoothscale", return_value=scaled_small)
+    surf, encoded_png, zipped = renpy.display.core._encode_screenshot(raw_surf, (320, 180), True)
+    assert surf is scaled_small
+    assert encoded_png == png_bytes
+    assert zipped is not None
+
+    iface.finish_pending()
+    assert iface._bg_pool is None
+
+
+@pytest.mark.parametrize("is_mobile", [False, True])
+def test_save_uses_background_persistent_on_desktop_and_skips_rescan(mocker, tmp_path, is_mobile):
+    """save() uses background persistent updates on desktop and relies on FileLocation.save() instead of rescanning."""
+    mocker.patch.object(renpy, "mobile", is_mobile)
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(renpy.config, "save", True)
+    mocker.patch.object(renpy.config, "save_callbacks", [], create=True)
+    mocker.patch.object(renpy.config, "save_json_callbacks", [])
+    mocker.patch.object(renpy.exports, "get_game_runtime", return_value=0)
+    mocker.patch.object(renpy.game, "interface", SimpleNamespace())
+    mocker.patch.object(renpy.game, "log", SimpleNamespace(freeze=lambda wait: {}))
+    mocker.patch.object(renpy.loadsave, "dump", side_effect=lambda data, f: f.write(b"checkpoint"))
+    clear_slot = mocker.patch.object(renpy.loadsave, "clear_slot")
+    mocker.patch.object(renpy.savetoken, "sign_data", return_value=b"sig")
+    update = mocker.patch.object(renpy.persistent, "update")
+
+    filename = tmp_path / "slot"
+    scan = mocker.Mock(side_effect=AssertionError("unexpected scan"))
+    location = SimpleNamespace(save=lambda slot, record: record.write_file(str(filename)), scan=scan)
+    mocker.patch.object(renpy.loadsave, "location", location)
+
+    renpy.loadsave.save("slot", include_screenshot=False)
+
+    update.assert_called_once_with(background=not is_mobile)
+    scan.assert_not_called()
+    clear_slot.assert_called_once_with("slot")

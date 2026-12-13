@@ -1411,6 +1411,12 @@ Saving and Loading
     To locate the save directory, read :var:`config.savedir` instead of
     this variable.
 
+.. var:: config.save_compression_level = None
+
+    The Deflate compression level for newly written saves. None uses the
+    default level. Values from 0 to 9 trade compression time for file size.
+    A level of 1 favors fast saves. The save format is unchanged.
+
 .. var:: config.save_dump = False
 
     If set to True, Ren'Py will create the file save_dump.txt whenever it
@@ -1820,7 +1826,7 @@ Showing Images
     static GLBs with embedded geometry after verifying that skipping vertex
     deduplication, vertex cache optimization and degenerate-face detection
     produces the same imported geometry. Plain filenames apply to
-    :class:`GLTFModel` with ``scene``, ``material``, and ``tangents`` all disabled.
+    :class:`GLTFModel` with ``scene``, ``material``, and ``tangents`` disabled.
 
     For static material or scene imports without generated tangents, use
     ``(filename, "material")`` or ``(filename, "scene")`` keys respectively.

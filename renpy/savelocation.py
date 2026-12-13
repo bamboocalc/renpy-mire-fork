@@ -219,10 +219,15 @@ class FileLocation(object):
         with disk_lock:
             record.write_file(filename)
 
+            try:
+                self.mtimes[slotname] = os.path.getmtime(filename)
+            except OSError:
+                pass
+
+        renpy.loadsave.clear_slot(slotname)
         renpy.util.expose_file(filename)
 
         self.sync()
-        self.scan()
 
     def list(self):
         """

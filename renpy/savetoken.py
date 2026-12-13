@@ -36,6 +36,9 @@ token_dir = None  # type: str|None
 # A list of the keys used to sign saves, stored as DER-encoded strings.
 signing_keys = []  # type: list[bytes]
 
+# Reuse the keys validated by load_tokens instead of deriving their public points again on each save.
+_loaded_signers = {}  # type: dict[bytes, ecdsa.SigningKey]
+
 # A list of the keys used to verify saves, stored as DER-encoded strings.
 verifying_keys = []  # type: list[bytes]
 
@@ -87,7 +90,9 @@ def sign_data(data):
     rv = ""
 
     for i in signing_keys:
-        sk = ecdsa.SigningKey.from_der(i)
+        sk = _loaded_signers.get(i)
+        if sk is None:
+            sk = ecdsa.SigningKey.from_der(i)
 
         if sk is not None and sk.verifying_key is not None:
             sig = sk.sign(data)
@@ -271,6 +276,7 @@ def load_tokens(keys_fn):
     global verifying_keys
 
     signing_keys = []
+    _loaded_signers.clear()
     verifying_keys = []
 
     # Load the signing and verifying keys.
@@ -281,7 +287,9 @@ def load_tokens(keys_fn):
             if kind == "signing-key":
                 sk = ecdsa.SigningKey.from_der(key)
                 if sk is not None and sk.verifying_key is not None:
-                    signing_keys.append(sk.to_der())  # type: ignore
+                    der = sk.to_der()
+                    signing_keys.append(der)
+                    _loaded_signers[der] = sk
                     verifying_keys.append(sk.verifying_key.to_der())
             elif kind == "verifying-key":
                 verifying_keys.append(key)  # type: ignore

@@ -107,18 +107,131 @@ class AlwaysRollback(renpy.revertable.RevertableObject):
 
 NOROLLBACK_TYPES = tuple()  # type: tuple[type, type, type, type, type]
 
+_REACH_SCALARS = frozenset((str, bytes, int, float, bool, type(None)))
+_REACH_SEQS = frozenset((list, tuple, set, frozenset))
+_reach_type_cache = {}
+_reach_cached_types = None
+
+
+def _reach_fast(roots_iter, reachable_ids):
+    """Iterative cycle-safe reachability walk collecting object ids without per-node recursion or exception probes."""
+    global _reach_cached_types
+    if _reach_cached_types != NOROLLBACK_TYPES:
+        _reach_type_cache.clear()
+        _reach_cached_types = NOROLLBACK_TYPES
+
+    _id = id
+    _type = type
+    scalars = _REACH_SCALARS
+    seqs = _REACH_SEQS
+    tcache = _reach_type_cache
+    stack = [r for r in roots_iter if _type(r) not in scalars]
+    append = stack.append
+    extend = stack.extend
+    pop = stack.pop
+
+    while stack:
+        obj = pop()
+        cls = _type(obj)
+        if cls in scalars:
+            continue
+
+        idobj = _id(obj)
+        if idobj in reachable_ids:
+            continue
+        reachable_ids.add(idobj)
+
+        if cls is dict:
+            try:
+                extend(obj.keys())
+                extend(obj.values())
+            except Exception:
+                pass
+            continue
+
+        if cls in seqs:
+            try:
+                extend(obj)
+            except Exception:
+                pass
+            continue
+
+        info = tcache.get(cls)
+        if info is None:
+            if issubclass(cls, NOROLLBACK_TYPES):
+                info = 0
+            else:
+                has_dict = any("__dict__" in base.__dict__ for base in cls.__mro__)
+                is_str_bytes = issubclass(cls, (str, bytes))
+                has_len = (not is_str_bytes) and (getattr(cls, "__len__", None) is not None)
+                has_iter = has_len and (getattr(cls, "__iter__", None) is not None)
+                has_values = has_len and (getattr(cls, "values", None) is not None)
+                info = (has_dict, has_len, has_iter, has_values)
+            tcache[cls] = info
+
+        if info == 0:
+            continue
+
+        has_dict, has_len, has_iter, has_values = info
+
+        if has_dict:
+            try:
+                fields = getattr(obj, "__dict__", None)
+                if fields is not None:
+                    nosave = getattr(obj, "nosave", None)
+                    if nosave is None:
+                        extend(fields.values())
+                    else:
+                        excluded = getattr(obj, "noreach", nosave)
+                        if _type(excluded) is list and not excluded:
+                            extend(fields.values())
+                        else:
+                            for k, v in fields.items():
+                                if k not in excluded:
+                                    append(v)
+            except Exception:
+                pass
+
+        if has_len:
+            try:
+                if not len(obj):
+                    continue
+            except Exception:
+                continue
+
+            if has_iter:
+                try:
+                    for v in obj.__iter__():
+                        append(v)
+                except Exception:
+                    pass
+
+            if has_values:
+                try:
+                    for v in obj.values():
+                        append(v)
+                except Exception:
+                    pass
+
+
+_none_id = id(None)
+
 
 def reached(obj, reachable, wait):
     """
     @param obj: The object that was reached.
 
     `reachable`
-        A map from id(obj) to int. The int is 1 if the object was reached
-        normally, and 0 if it was reached, but inherits from NoRollback.
+        A map from object IDs to the objects reached so far.
     """
 
     if wait:
         wait()
+
+    # None occurs repeatedly in scene and transform state.
+    if obj is None:
+        reachable[_none_id] = None
+        return
 
     idobj = id(obj)
 
@@ -127,24 +240,43 @@ def reached(obj, reachable, wait):
 
     reachable[idobj] = obj
 
+    # Exact builtins have no instance fields. Subclasses can own rollback data.
+    cls = type(obj)
+    if cls is str or cls is bytes or cls is int or cls is float or cls is bool:
+        return
+
+    if cls is list or cls is tuple or cls is dict or cls is set or cls is frozenset:
+        try:
+            for v in obj:
+                reached(v, reachable, wait)
+        except Exception:
+            pass
+
+        if cls is dict:
+            try:
+                for v in obj.values():
+                    reached(v, reachable, wait)
+            except Exception:
+                pass
+        return
+
     if isinstance(obj, NOROLLBACK_TYPES):
         return
 
     try:
-        nosave = getattr(obj, "nosave", None)
+        fields = getattr(obj, "__dict__", None)
+        if fields is not None:
+            nosave = getattr(obj, "nosave", None)
+            excluded = getattr(obj, "noreach", nosave) if nosave is not None else None
 
-        if nosave is not None:
-            nosave = getattr(obj, "noreach", nosave)
-
-            for k, v in vars(obj).items():
-                if k not in nosave:
+            # Object.nosave defaults to an empty list. Custom filters can be falsey.
+            if nosave is None or (type(excluded) is list and not excluded):
+                for v in fields.values():
                     reached(v, reachable, wait)
-
-        else:
-            # Fields have to be indexed by strings, so no need to check if
-            # the filed is reached.
-            for v in vars(obj).values():
-                reached(v, reachable, wait)
+            else:
+                for k, v in fields.items():
+                    if k not in excluded:
+                        reached(v, reachable, wait)
 
     except Exception:
         pass
@@ -346,25 +478,43 @@ class Rollback(renpy.object.Object):
 
         self.purged = True
 
-        # Add objects reachable from the stores. (Objects that might be
-        # unreachable at the moment.)
-        for changes in self.stores.values():
-            for _k, v in changes.items():
-                if v is not deleted:
+        if wait is None and type(reachable) is set:
+            roots = [
+                v
+                for changes in self.stores.values()
+                for _k, v in changes.items()
+                if v is not deleted
+            ]
+            roots.extend((
+                self.context.info,
+                self.context.music,
+                self.context.movie,
+                self.context.modes,
+            ))
+            for d in self.context.dynamic_stack:
+                roots.extend(d.values())
+            roots.append(self.context.scene_lists.get_all_displayables())
+            _reach_fast(roots, reachable)
+        else:
+            # Add objects reachable from the stores. (Objects that might be
+            # unreachable at the moment.)
+            for changes in self.stores.values():
+                for _k, v in changes.items():
+                    if v is not deleted:
+                        reached(v, reachable, wait)
+
+            # Add in objects reachable through the context.
+            reached(self.context.info, reachable, wait)
+            reached(self.context.music, reachable, wait)
+            reached(self.context.movie, reachable, wait)
+            reached(self.context.modes, reachable, wait)
+
+            for d in self.context.dynamic_stack:
+                for v in d.values():
                     reached(v, reachable, wait)
 
-        # Add in objects reachable through the context.
-        reached(self.context.info, reachable, wait)
-        reached(self.context.music, reachable, wait)
-        reached(self.context.movie, reachable, wait)
-        reached(self.context.modes, reachable, wait)
-
-        for d in self.context.dynamic_stack:
-            for v in d.values():
-                reached(v, reachable, wait)
-
-        # Add in objects reachable through displayables.
-        reached(self.context.scene_lists.get_all_displayables(), reachable, wait)
+            # Add in objects reachable through displayables.
+            reached(self.context.scene_lists.get_all_displayables(), reachable, wait)
 
         # Purge object update information for unreachable objects.
         new_objects = []
@@ -389,7 +539,10 @@ class Rollback(renpy.object.Object):
                 objects_changed = True
 
                 new_objects.append((o, rb))
-                reached(rb, reachable, wait)
+                if wait is None and type(reachable) is set:
+                    _reach_fast((rb,), reachable)
+                else:
+                    reached(rb, reachable, wait)
 
         del self.objects[:]
         self.objects.extend(new_objects)
@@ -697,9 +850,19 @@ class RollbackLog(renpy.object.Object):
         global NOROLLBACK_TYPES
         NOROLLBACK_TYPES = (types.ModuleType, renpy.python.StoreModule, SlottedNoRollback, io.IOBase, type)
 
-        reachable = {}
+        if wait is None:
+            reachable = set()
+            flat_roots = list(roots.values())
+            for c in renpy.game.contexts:
+                flat_roots.append(c.info)
+                flat_roots.append(c.music)
+                for d in c.dynamic_stack:
+                    flat_roots.extend(d.values())
+            _reach_fast(flat_roots, reachable)
+        else:
+            reachable = {}
 
-        reached_vars(roots, reachable, wait)
+            reached_vars(roots, reachable, wait)
 
         revlog = self.log[:]
         revlog.reverse()

@@ -401,3 +401,34 @@ def test_rejects_invalid_private_key_constructor_scalar(scalar):
 
     with pytest.raises(ValueError):
         ecsign.SigningKey(privkey=scalar)
+
+
+@pytest.mark.parametrize("curve", CURVES)
+def test_fixed_base_generator_table_matches_jacobian_mul(curve):
+    """Fixed-base 4-bit window multiplication on G must match plain Jacobian multiplication and deterministic signing."""
+
+    gx, gy = curve.generator
+    scalars = [
+        1,
+        2,
+        15,
+        16,
+        255,
+        256,
+        curve.order - 1,
+        int.from_bytes(b"\x13\x37\xab\xcd" * 8, "big") % (curve.order - 1) + 1,
+        int.from_bytes(b"\xf0\x0f\x55\xaa" * 8, "big") % (curve.order - 1) + 1,
+    ]
+    for scalar in scalars:
+        expected = ecsign._to_affine(curve, *ecsign._mul_jacobian(curve, scalar, gx, gy, 1))
+        actual = ecsign._to_affine(curve, *ecsign._mul_g_jacobian(curve, scalar))
+        assert actual == expected
+
+    sk = ecsign.SigningKey.from_secret_exponent(123456789, curve=curve)
+    vk = sk.verifying_key
+    for nonce in (1, 17, curve.order - 1):
+        sig = sk.sign(b"save-payload", k=nonce)
+        expected_pt = ecsign._to_affine(curve, *ecsign._mul_jacobian(curve, nonce, gx, gy, 1))
+        assert expected_pt is not None
+        assert int.from_bytes(sig[:32], "big") == expected_pt[0] % curve.order
+        assert vk.verify(sig, b"save-payload")
