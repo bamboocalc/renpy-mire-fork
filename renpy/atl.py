@@ -2266,6 +2266,29 @@ class Function(Statement):
             return "next", 0 if block else st, None
 
 
+def _parse_inherit(l):
+    """Leave the lexer untouched when inherit is an expression, as in inherit() or inherit zoom 2.0."""
+
+    cp = l.checkpoint()
+    if not l.keyword("inherit"):
+        return None
+
+    name = l.name()
+    if name == "None":
+        return ()
+
+    if name and name not in ("pass", "clockwise", "counterclockwise"):
+        names = [name]
+        while l.match(","):
+            names.append(l.require(l.name, "property name"))
+
+        if len(names) > 1 or l.eol():
+            return tuple(names)
+
+    l.revert(cp)
+    return None
+
+
 # This parses an ATL block. `nested` is True for a block inside another ATL block.
 def parse_atl(l, nested=False):
     l.advance()
@@ -2373,7 +2396,7 @@ def parse_atl(l, nested=False):
             l.expect_noblock("animation")
             animation = True
 
-        elif l.keyword("inherit"):
+        elif (names := _parse_inherit(l)) is not None:
             if nested:
                 l.error("The inherit statement may only be used in the top-level block of a transform.")
 
@@ -2383,20 +2406,12 @@ def parse_atl(l, nested=False):
             if inherit is not None:
                 l.error("The inherit statement may only be used once in a transform.")
 
-            if l.keyword("None"):
-                inherit = ()
-            else:
-                names = [l.require(l.name, "property name or None")]
+            try:
+                renpy.display.transform.get_inherit_properties(names)
+            except Exception as e:
+                l.error(str(e))
 
-                while l.match(","):
-                    names.append(l.require(l.name, "property name"))
-
-                try:
-                    renpy.display.transform.get_inherit_properties(names)
-                except Exception as e:
-                    l.error(str(e))
-
-                inherit = tuple(names)
+            inherit = names
 
             # The names take every comma on the line, so the statement must be alone on its line.
             if not l.eol():

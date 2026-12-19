@@ -53,6 +53,13 @@ def test_no_child(source):
     [
         "child",
         "'img'",
+        "inherit",
+        "inherit()",
+        "inherit(0.5)",
+        "inherit.child",
+        "inherit[0]",
+        "block:\n    inherit",
+        "inherit with dissolve",
         "alpha 0.5\nchild",
         "parallel:\n    child\nparallel:\n    alpha 0.5",
         "choice:\n    child",
@@ -93,6 +100,7 @@ def parse_atl_source(source: str) -> tuple[renpy.atl.RawBlock | None, str]:
     "source, expected",
     [
         pytest.param("zoom 2.0", None, id="absent"),
+        pytest.param("inherit zoom 2.0", None, id="expression-with-property"),
         pytest.param("inherit zoom", ("zoom",), id="one"),
         pytest.param("inherit zoom, align, matrixcolor", ("zoom", "align", "matrixcolor"), id="several"),
         pytest.param("inherit None", (), id="none"),
@@ -119,7 +127,6 @@ def test_inherit_statement(source, expected):
         pytest.param("block:\n    inherit zoom", "top-level block", id="nested-block"),
         pytest.param("parallel:\n    inherit zoom", "top-level block", id="nested-parallel"),
         pytest.param("inherit zoom\ninherit alpha", "only be used once", id="twice"),
-        pytest.param("inherit", "property name or None", id="no-names"),
         pytest.param("inherit zoom,", "property name", id="trailing-comma"),
         pytest.param("inherit zoom, alpha 0.5", "line by itself", id="statement-after-names"),
         pytest.param("inherit None, zoom 2.0", "line by itself", id="statement-after-none"),
@@ -129,7 +136,7 @@ def test_inherit_statement(source, expected):
 )
 def test_inherit_statement_errors(source, message):
     """
-    Misspelled or uninheritable names, use inside a nested block, and repeated or empty inherit statements
+    Misspelled or uninheritable names, use inside a nested block, and repeated inherit statements
     are parse errors rather than being silently ignored.
     """
 

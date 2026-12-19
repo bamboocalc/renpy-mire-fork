@@ -649,13 +649,11 @@ class ShaderPart(object):
 
             raise Exception("In shader {}: glsl={!r} is not a known GLSL dialect. Use {}.".format(name, glsl, options))
 
-        # This is checked before the part is registered, so that it doesn't replace a valid part with the same name.
         for k in kwargs:
             if (local is None) and k in ("vertex_" + FIRST, "vertex_" + LAST, "fragment_" + FIRST, "fragment_" + LAST):
                 raise Exception(f"In shader {name}: {k} can only be given to a shader part that is given local.")
 
         self.name = name
-        shader_part[name] = self
 
         self.declared_glsl = GLSL_DIALECTS[glsl] if (glsl is not None) else None
 
@@ -702,7 +700,7 @@ class ShaderPart(object):
         for m in re.finditer(r"\b\w+\b", self.fragment_functions):
             fragment_used.add(m.group(0))
 
-        self.uniforms = []
+        uniforms = []
 
         # The chunks of GLSL this part supplies, before names are expanded.
         raw_sources = [variables, vertex_functions, fragment_functions]
@@ -784,11 +782,10 @@ class ShaderPart(object):
             if v.name in fragment_used:
                 self.fragment_variables.add(v)
 
-            if v.storage == "uniform" and not private_uniforms:
-                renpy.display.transform.add_uniform(v.name, v.type)
-
             if v.storage == "uniform":
-                self.uniforms.append(v.name)
+                uniforms.append(v)
+
+        self.uniforms = [v.name for v in uniforms]
 
         # Uniforms declared without an operation, and a map from the base name of a uniform declared with an
         # operation, like u_color_OP_premul, to its operations. A uniform with an operation takes the default for
@@ -861,6 +858,13 @@ class ShaderPart(object):
         self.cache_digest = hashlib.sha256(
             json.dumps(cache_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).digest()
+
+        # A rejected replacement must leave the existing shader and ATL properties intact.
+        if not private_uniforms:
+            for v in uniforms:
+                renpy.display.transform.add_uniform(v.name, v.type)
+
+        shader_part[self.name] = self
 
     def set_local(self, local, raw_sources):
         """

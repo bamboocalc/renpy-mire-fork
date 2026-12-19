@@ -417,6 +417,19 @@ def test_local_rejects_names_that_cannot_be_local(shader_parts, local: object, m
         )
 
 
+def test_invalid_local_preserves_registered_shader(shader_parts) -> None:
+    """A rejected replacement must leave the previous shader usable and its own uniforms out of ATL."""
+
+    original = make_tint()
+    digest = shadercache.shader_recipe_digest((original.name,), False, 300)
+
+    with pytest.raises(Exception, match="not a uniform"):
+        shadercache.register_shader(original.name, variables="uniform vec4 u_rejected_tint;", local=["u_missing"])
+
+    assert shadercache.shader_recipe_digest((original.name,), False, 300) == digest
+    assert not hasattr(renpy.display.transform.Transform, "u_rejected_tint")
+
+
 @pytest.mark.parametrize("name", ["test_OP_repeat", "OP.repeat", "test.OP", "test_DOT_repeat"])
 def test_repeatable_part_name_cannot_contain_separator(shader_parts, name: str) -> None:
     """
