@@ -138,6 +138,7 @@ formats = {
     "jpeg",
     "webp",
     "qoi",
+    "rlz4",
     "avif",
     "tga",
     "bmp",
@@ -146,7 +147,7 @@ formats = {
 }
 
 # Formats we can load reentrantly.
-safe_formats = {"png", "jpg", "jpeg", "webp", "qoi"}
+safe_formats = {"png", "jpg", "jpeg", "webp", "qoi", "rlz4"}
 
 # Lock used for loading unsafe formats.
 image_load_lock = threading.RLock()

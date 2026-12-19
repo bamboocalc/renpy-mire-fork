@@ -294,11 +294,13 @@ def _texture_cost(image):
     if size is None:
         return (2, sys.maxsize)
     lower = filename.lower()
-    # KTX2 skips CPU decode and mipmap generation; QOI decodes much faster than PNG/JPEG.
+    # KTX2 skips CPU decode and mipmap generation; QOI decodes much faster than PNG/JPEG, and RLZ4 faster still.
     if lower.endswith(".ktx2"):
         weight = size // 4
     elif lower.endswith(".qoi"):
         weight = size // 2
+    elif lower.endswith(".rlz4"):
+        weight = size // 8
     else:
         weight = size
     return (1, weight)
