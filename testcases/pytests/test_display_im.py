@@ -230,6 +230,35 @@ def test_texture_load_properties(cache, draw, raw, premultiply, mipmap, srgb, pr
     assert draw.load_texture.call_args.kwargs == {"properties": properties}
 
 
+@pytest.mark.parametrize("cache_surfaces", [False, True])
+@pytest.mark.parametrize(
+    "blue, alpha, srgb, supported, compact",
+    [
+        (0, 255, False, True, True),
+        (1, 255, False, True, False),
+        (0, 254, False, True, False),
+        (0, 255, True, True, False),
+        (0, 255, False, False, False),
+    ],
+)
+def test_rg8_requires_lossless_linear_pixels(mocker, cache, draw, cache_surfaces, blue, alpha, srgb, supported, compact):
+    """A changed last pixel in a pitched image must preserve B/A. Only GPU storage shrinks."""
+    mocker.patch.object(renpy.config, "cache_surfaces", cache_surfaces)
+    draw.gles = False
+    draw.gl_extensions = {"GL_ARB_texture_rg"} if supported else set()
+    parent = renpy.pygame.Surface((13, 10))
+    parent.fill((33, 77, 255, 255))
+    surf = parent.subsurface((1, 0, 10, 10))
+    surf.fill((33, 77, 0, 255))
+    surf.set_at((9, 9), (11, 22, blue, alpha))
+    surf.opaque = True  # Even an incorrect source hint must not discard a varying alpha channel.
+    image = im.UnoptimizedTexture(im.Image("light.qoi"), premultiply=not srgb, srgb=srgb)
+    mocker.patch.object(image, "load", return_value=surf)
+    cache.get(image, texture=True)
+    assert draw.load_texture.call_args.kwargs["properties"].get("rg8", False) is compact
+    assert cache.get_total_size() == (67 if compact else 134) + (100 if cache_surfaces else 0)
+
+
 def test_color_space_and_sampler_keep_separate_textures(cache):
     """One image can serve as color or data, or use different samplers, without reusing incompatible GPU storage."""
     image = im.Null()

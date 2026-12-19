@@ -69,6 +69,16 @@ class CacheEntry:
 
         # The bytes of GPU-ready pixel/block data, or None for a surface.
         self.compressed_size: int | None = getattr(surf, "compressed_size", None)
+        draw = renpy.display.draw
+        self.rg8 = (
+            isinstance(what, UnoptimizedTexture)
+            and not what.srgb
+            and isinstance(surf, renpy.pygame.Surface)
+            and surf.opaque
+            and not getattr(draw, "gles", True)
+            and "GL_ARB_texture_rg" in getattr(draw, "gl_extensions", ())
+            and renpy.gl2.gl2texture.fits_rg8(surf)
+        )
         if isinstance(surf, HDRImage):
             mipmap = what.mipmap
             if mipmap is None:
@@ -89,6 +99,8 @@ class CacheEntry:
         else:
             multiplier = 1.34  # 1 for the texture, .34 for mipmaps.
 
+        if self.rg8:
+            multiplier -= 0.67  # Half the GPU texture and mipmaps. Any cached surface remains RGBA.
         return int(self.bounds[2] * self.bounds[3] * multiplier)
 
 
@@ -603,6 +615,8 @@ class Cache:
 
                 if image.srgb:
                     properties["srgb"] = True
+                if ce.rg8:
+                    properties["rg8"] = True
 
                 if image.mipmap is not None:
                     properties["mipmap"] = image.mipmap

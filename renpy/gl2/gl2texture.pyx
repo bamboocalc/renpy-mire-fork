@@ -64,6 +64,28 @@ cdef extern from "ffmedia.h":
 # This has different names in GL and GLES, but the same value.
 cdef GLenum RGBA8 = 0x8058
 
+
+def fits_rg8(Surface surface not None):
+    """RG textures sample as (r, g, 0, 1). Check every pixel, including the last row of pitched surfaces."""
+    cdef SDL_Surface *s = surface.sdl_surface
+    cdef unsigned char *row
+    cdef int x, y
+    cdef bint fits = True
+    if s == NULL or s.format != SDL_PIXELFORMAT_RGBA32 or s.pixels == NULL:
+        return False
+    with nogil:
+        for y in range(s.h):
+            row = <unsigned char *> s.pixels + <Py_ssize_t> y * s.pitch
+            for x in range(s.w):
+                if row[2] != 0 or row[3] != 255:
+                    fits = False
+                    break
+                row += 4
+            if not fits:
+                break
+    return fits
+
+
 # An extension here,
 cdef GLenum TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
 cdef GLenum MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF
@@ -1625,6 +1647,8 @@ cdef class GLTexture(GL2Model):
         cdef cbool premul_ok = True
         cdef void *sync = NULL
         cdef GLint internal_format = GL_SRGB8_ALPHA8 if self.properties.get("srgb", False) else GL_RGBA
+        if self.properties.get("rg8", False):
+            internal_format = GL_RG8
         cdef bint immutable
 
         if self.loaded:
@@ -1876,6 +1900,8 @@ cdef class GLTexture(GL2Model):
         # each mipmap, while allocating the space first reduces that to ~1ms.
 
         texture_size = tw * th * (8 if properties.get("hdr", False) else 4)
+        if properties.get("rg8", False):
+            texture_size = tw * th * 2
         if self.has_mipmaps():
             texture_size = int(texture_size * 1.34)
         if worker:
@@ -1922,6 +1948,8 @@ cdef class GLTexture(GL2Model):
         cdef GLint internal_format = GL_SRGB8_ALPHA8 if properties.get("srgb", False) else GL_RGBA
         cdef GLint sized_format = GL_SRGB8_ALPHA8 if properties.get("srgb", False) else RGBA8
         cdef GLenum data_type = GL_UNSIGNED_BYTE
+        if properties.get("rg8", False):
+            internal_format = sized_format = GL_RG8
         if properties.get("hdr", False):
             internal_format = GL_RGBA16F
             sized_format = GL_RGBA16F
@@ -2005,7 +2033,7 @@ cdef class GLTexture(GL2Model):
         # Generating mipmaps changes the storage that a later target would expect.
         self.storage = None
         texture_size = (self.texture_width * self.texture_height * 8 if self.properties.get("hdr", False) or hdr_image
-            else self.width * self.height * 4)
+            else self.width * self.height * (2 if self.properties.get("rg8", False) else 4))
         extra_size = int(texture_size * .34)
         self.loader.total_texture_size += extra_size
         if "allocated_size" in self.properties:

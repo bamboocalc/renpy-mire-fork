@@ -55,6 +55,23 @@ init python:
                    for y in (0, 510, 511, 513, 514, 1023, 1024)]
         return hashlib.sha256(stream.getvalue()).hexdigest(), samples
 
+    def texture_upload__compare_rg8():
+        import renpy.pygame as pygame
+        draw = renpy.display.draw
+        if draw.gles or "GL_ARB_texture_rg" not in draw.gl_extensions:
+            return True
+        surface = pygame.Surface((516, 259), pygame.SRCALPHA, 32).subsurface((1, 1, 513, 257))
+        surface.fill((64, 123, 0, 255))
+        surface.fill((239, 3, 0, 255), (0, 128, 513, 129))
+        surface.opaque = True
+        compact = draw.load_texture(surface, properties={"rg8": True, "mipmap": True})
+        reference = draw.load_texture(surface, properties={"mipmap": True})
+        compact.load()
+        reference.load()
+        assert compact.properties["allocated_size"] == int(513 * 257 * 2 * 1.34)
+        result = texture_upload__samples(compact)
+        return result == texture_upload__samples(reference) and result[1][0] != result[1][-1]
+
     def texture_upload__compare_pbo(chunk_size, premultiplied):
         """Compare complete frames from direct and pixel unpack buffer uploads with the same source pitch."""
         previous_size, previous_pbo = config.texture_upload_chunk_size, config.texture_upload_use_pbo
@@ -158,6 +175,9 @@ testsuite texture_upload:
 
     after testcase:
         $ config.texture_upload_chunk_size = _upload_chunk_size
+
+    testcase rg8_matches_rgba_on_a_pitched_surface:
+        assert eval texture_upload__compare_rg8()
 
     testcase direct_upload_matches_buffered_upload:
         parameter chunk_size = [0, 256 * 1024]

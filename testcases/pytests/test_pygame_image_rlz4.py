@@ -38,6 +38,20 @@ def load(data):
     return pygame.image.load(io.BytesIO(data), "texture.rlz4")
 
 
+@pytest.mark.parametrize("filename", ["room.qoi", "overlay.png", "battle.webp", "texture.rlz4"])
+def test_rlz4_under_logical_name(filename):
+    """Renamed images in an archive retain their original extension and start at the current stream offset."""
+    from renpy.display import pgrender
+
+    pixels = bytes((13, 42, 73, 0, 99, 51, 0, 255))
+    data = b"prefix" + header(2, 1, 4) + literals_block(pixels)
+    stream = io.BufferedReader(pygame.iostream.IOBuffer(data))
+    stream.seek(6)
+    surface = pgrender.load_image(stream, filename, copy=False)
+    assert bytes(surface.get_buffer()) == pixels
+    assert not surface.opaque
+
+
 def test_literal_pixels_load_exactly():
     """Pixels stored as LZ4 literals come back byte for byte as RGBA32, at the header's size."""
 

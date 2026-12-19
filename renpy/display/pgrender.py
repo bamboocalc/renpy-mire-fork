@@ -148,6 +148,7 @@ formats = {
 
 # Formats we can load reentrantly.
 safe_formats = {"png", "jpg", "jpeg", "webp", "qoi", "rlz4"}
+image_signatures = {b"qoif": "qoi", b"RLZ4": "rlz4"}
 
 # Lock used for loading unsafe formats.
 image_load_lock = threading.RLock()
@@ -175,16 +176,14 @@ def load_image(f, filename, size=None, copy=True):
     try:
         # A renamed file can retain its old extension; probe the same unwrapped stream the decoder uses.
         stream = pygame.iostream.open_io(f)
-        is_qoi = False
-        if ext != "qoi" and stream.seekable():
+        hint = filename
+        if stream.seekable():
             start = stream.tell()
             header = stream.read(4)
             stream.seek(start)
-            is_qoi = header == b"qoif"
-
-        hint = "image.qoi" if is_qoi else filename
-        if is_qoi:
-            ext = "qoi"
+            if header in image_signatures:
+                ext = image_signatures[header]
+                hint = "image." + ext
         if ext in safe_formats:
             surf = pygame.image.load(stream, hint, size=size)
         else:
