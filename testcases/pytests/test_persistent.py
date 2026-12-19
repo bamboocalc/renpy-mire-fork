@@ -165,6 +165,48 @@ def test_sync_entry_points_and_restart(mocker, location, game_persistent, encodi
     assert location.background_modes == [False] * 3
 
 
+@pytest.mark.parametrize("init_phase", [True, False])
+def test_merged_preferences_survive_restart(mocker, tmp_path, init_phase):
+    """
+    A newer file must update the preferences held by the store. Later changes to that object must reach disk.
+    Only startup can switch translations, and an older game may lack one of the current game's mixers.
+    """
+
+    mocker.patch.object(renpy.game, "contexts", [SimpleNamespace(init_phase=init_phase)])
+    mocker.patch.object(renpy.config, "savedir", str(tmp_path))
+    mocker.patch.object(renpy.savetoken, "should_upgrade", True)
+
+    current = persistent.init()
+    prefs = current._preferences
+    prefs.language = "french"
+    prefs.resource_path_translations = {"title.png": "titre.png"}
+    prefs.volumes["ambience"] = 0.5
+    prefs.mute["ambience"] = True
+    mocker.patch.object(renpy.game, "persistent", current)
+    mocker.patch.object(renpy.game, "preferences", prefs)
+    persistent.find_changes()
+    current._changed["_preferences"] = 1.0
+
+    other = persistent.Persistent()
+    other._preferences.text_cps = 88
+    other._changed["_preferences"] = 2.0
+    (tmp_path / "persistent").write_bytes(persistent.zlib.compress(persistent.dumps(other)))
+    location = renpy.savelocation.FileLocation(str(tmp_path))
+    mocker.patch.object(renpy.loadsave, "location", location)
+    location.scan()
+    persistent.update()
+
+    assert prefs.text_cps == 88
+    assert prefs.language == (None if init_phase else "french")
+    assert prefs.resource_path_translations == ({} if init_phase else {"title.png": "titre.png"})
+    assert prefs.volumes["ambience"] == 0.5
+    assert prefs.mute["ambience"] is True
+
+    prefs.text_cps = 99
+    persistent.update()
+    assert persistent.init()._preferences.text_cps == 99
+
+
 def test_background_check_skips_busy_disk(mocker, location, game_persistent, encoding):
     """
     The per-interaction check doesn't wait while another thread holds the disk lock. It neither merges nor

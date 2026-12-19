@@ -700,6 +700,10 @@ fix_dlc("renios", "renios")
                 self.log.close()
                 return
 
+            # A web-only build must not replace a previous build's update index with an empty one.
+            if not any(p["update"] for p in build_packages):
+                self.build_update = False
+
             self.scan_and_classify(project.path, build["base_patterns"])
 
             if noarchive:

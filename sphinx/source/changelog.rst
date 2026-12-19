@@ -4,6 +4,8 @@ Changelog (Ren'Py 7.x-)
 
 *There is also a list of* :doc:`incompatible changes <incompatible>`
 
+.. _renpy-8.7.0:
+
 8.7.0
 =====
 
@@ -19,6 +21,47 @@ environment lighting, mask alpha-to-coverage, and resting-frame supersampling.
 The audio mixer limits the combined output of all channels to -0.5 dBFS, rather than clipping it at full scale.
 Output below that level is unchanged and not delayed.
 
+Performance
+-----------
+
+Rendering to a texture, which Ren'Py does for meshes, many shaders, and :tpref:`mesh` transforms, is faster,
+especially on mobile devices:
+
+* Where the graphics driver allows it, Ren'Py draws directly into the texture, rather than drawing elsewhere and
+  copying the result into the texture.
+* Textures that are rendered to are reused from frame to frame, instead of being created again each frame.
+* When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
+  drawing is done, which saves memory bandwidth on mobile GPUs.
+
+Repeatable Shader Parts
+-----------------------
+
+A shader part can be applied by more than one nested transform, with each transform supplying its own values for the
+part's uniforms, by passing the new `local` argument to :func:`renpy.register_shader`. The effects are applied in a
+single drawing operation, so it isn't necessary to use :tpref:`mesh` to combine them. See
+:ref:`repeatable-shader-parts`.
+
+A repeatable shader part can give ``vertex_first``, ``fragment_first``, ``vertex_last``, and ``fragment_last`` text,
+which runs before or after the text with a priority, one transform at a time. The ``_first`` text runs from the
+outermost transform to the innermost, and the ``_last`` text from the innermost to the outermost.
+
+Transform Inheritance
+---------------------
+
+A transform can choose which properties it inherits from the transform it replaces, with the new
+:ref:`inherit <inherit-atl-statement>` ATL statement or the `inherit` argument of :class:`Transform`. For example,
+``inherit zoom, matrixcolor`` keeps the old zoom and color while every other property starts at its default, and
+``inherit None`` inherits nothing.
+
+Other Changes
+-------------
+
+Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
+``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
+raising an error. When the name is misspelled, the error message suggests the closest documented configuration
+variable.
+
+
 .. _renpy-8.6.3:
 
 8.6.3
@@ -28,11 +71,6 @@ Translations
 ------------
 
 The Question has been translated into Arabic with an RTL layout.
-
-.. _renpy-8.6.3:
-
-8.6.3
-=====
 
 Fixes
 -----
@@ -65,31 +103,15 @@ Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func
 When a game has no ``input`` screen, :func:`renpy.input` now honors its `copypaste`, `mask`,
 `pixel_width`, and `multiline` arguments.
 
-.. _renpy-8.7.0:
+Preference changes are saved after newer persistent data is merged into a running game.
 
-8.7.0
-=====
+Building a game for the web leaves the update files from an earlier build in place. Distributions exclude
+the private update keys ``update.pem`` and ``update_mldsa.pem``. New projects also exclude both keys from Git.
+See :doc:`updater` for existing projects.
 
-Performance
------------
-
-Rendering to a texture, which Ren'Py does for meshes, many shaders, and :tpref:`mesh` transforms, is faster,
-especially on mobile devices:
-
-* Where the graphics driver allows it, Ren'Py draws directly into the texture, rather than drawing elsewhere and
-  copying the result into the texture.
-* Textures that are rendered to are reused from frame to frame, instead of being created again each frame.
-* When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
-  drawing is done, which saves memory bandwidth on mobile GPUs.
-
-Other Changes
--------------
-
-Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
-``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
-raising an error. When the name is misspelled, the error message suggests the closest documented configuration
-variable.
-
+When a screen that is already showing is shown again more than once before it is redrawn, such as by two calls to
+:func:`renpy.show_screen` in a row, an ATL transform on a displayable added to the screen starts when the displayable
+first appears, instead of as if it had been there since the screen was first shown.
 
 .. _renpy-8.6.2:
 

@@ -26,12 +26,17 @@
 
             if fn.endswith(".zip"):
                 with zipfile.ZipFile(path) as zf:
-                    names = [ i for i in zf.namelist() if i.endswith("/renpy/LICENSE.txt") ]
+                    names_in_archive = zf.namelist()
+                    names = [ i for i in names_in_archive if i.endswith("/renpy/LICENSE.txt") ]
                     contents = [ zf.read(i) for i in names ]
             else:
                 with tarfile.open(path) as tf:
-                    names = [ i for i in tf.getnames() if i.endswith("/renpy/LICENSE.txt") ]
+                    names_in_archive = tf.getnames()
+                    names = [ i for i in names_in_archive if i.endswith("/renpy/LICENSE.txt") ]
                     contents = [ tf.extractfile(i).read() for i in names ]
+
+            if any(i.split("/")[-1] in ("update.pem", "update_mldsa.pem") for i in names_in_archive):
+                raise Exception("Private update key in {}.".format(fn))
 
             if not contents:
                 raise Exception("{} does not contain renpy/LICENSE.txt.".format(fn))
@@ -139,6 +144,48 @@
                         raise Exception("renpy/LICENSE.txt in {} does not match license.rst.".format(package))
         finally:
             shutil.rmtree(tempdir)
+
+        return True
+
+    def check_web_keeps_updates():
+        """
+        Checks that building the web package, which has no updates, leaves the update index and signatures that an
+        earlier build placed in the build destination alone. Like a web build started from the launcher, this gives
+        packagedest and leaves build_update at its default. No files are packaged, as this blocks the event loop
+        while it runs. Returns True if so, and raises an exception otherwise.
+        """
+
+        from pathlib import Path
+        import tempfile
+
+        class EmptyFilter(object):
+            def filter(self, file, variant, format):
+                return False
+
+        dest = Path(project.current.parent_path) / project.current.dump["build"]["destination"]
+        before = { fn : (dest / fn).read_bytes() for fn in ("updates.json", "updates.ecdsa") }
+
+        with tempfile.TemporaryDirectory(prefix="renpy-test-") as tempdir:
+            distribute.Distributor(project.current,
+                reporter=distribute.TextReporter(),
+                packages=[ "web" ],
+                noarchive=True,
+                packagedest=os.path.join(tempdir, "game"),
+                report_success=False,
+                scan=False,
+                files_filter=EmptyFilter(),
+                web_transform_renpy=True,
+                )
+
+            if not os.path.exists(os.path.join(tempdir, "game.zip")):
+                raise Exception("The web package was not built.")
+
+        for fn, data in before.items():
+            if not (dest / fn).exists():
+                raise Exception("The web build deleted {}.".format(fn))
+
+            if (dest / fn).read_bytes() != data:
+                raise Exception("The web build changed {}.".format(fn))
 
         return True
 
@@ -330,6 +377,7 @@ testsuite default:
             from pathlib import Path
             options = Path(persistent.temp_projects_directory) / "Test Project" / "game" / "test_updates.rpy"
             options.write_text("define build.include_update = True\n", encoding="utf-8")
+            (options.parent.parent / "update_mldsa.pem").write_text("test key", encoding="utf-8")
 
         click "Build Distributions"
         click "Build Updates"
@@ -340,6 +388,7 @@ testsuite default:
 
         assert eval check_dists_license()
         assert eval check_updates()
+        assert eval check_web_keeps_updates()
         assert eval check_mobile_license()
 
 

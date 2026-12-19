@@ -41,7 +41,16 @@ updates.ecdsa
 rpu/
    The rpu directory contains the metadata and data used by the updates.
 
-You should upload these to the same place on your webserver.
+You should upload these to the same place on your webserver. Building only
+packages without updates, such as the web package, leaves existing update
+files in place.
+
+Keep the private signing key :file:`update.pem` backed up and out of version
+control. If you also build with an SDK that creates :file:`update_mldsa.pem`,
+protect that key too. Ren'Py excludes both files from distributions and
+from the default :file:`.gitignore` for new projects. Add both names to an
+existing project's :file:`.gitignore`. If a key was already committed,
+removing it from the index leaves a copy in the repository's history.
 
 Functions
 ---------

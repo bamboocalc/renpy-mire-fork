@@ -356,6 +356,30 @@ def dictset_merge(old, new, current):
     return current
 
 
+def preferences_merge(old, new, current):
+    """Keep the preferences object referenced by the store and its clean copy."""
+
+    if new is current:
+        return current
+
+    values = vars(new).copy()
+
+    # Older versions of the game may not have all the current mixers.
+    for k in ("volumes", "mute"):
+        for mixer, value in getattr(current, k).items():
+            values[k].setdefault(mixer, value)
+
+    # Changing translations during an interaction would leave styles and images out of sync.
+    if renpy.game.contexts and not renpy.game.contexts[0].init_phase:
+        values["language"] = current.language
+        values["resource_path_translations"] = current.resource_path_translations
+
+    vars(current).clear()
+    vars(current).update(values)
+    return current
+
+
+register_persistent("_preferences", preferences_merge)
 register_persistent("_seen_ever", dictset_merge)
 register_persistent("_seen_images", dictset_merge)
 register_persistent("_seen_audio", dictset_merge)
