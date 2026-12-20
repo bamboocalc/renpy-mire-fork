@@ -1330,7 +1330,8 @@ cdef class GLTexture(GL2Model):
             direct = self.can_render_directly(tw, th, depth_rb)
 
         if not use_direct_rtt:
-            (<GL2Draw> draw).ensure_fbo_size(tw, th)
+            # Some drivers reject a smaller color or depth texture beside the shared renderbuffer.
+            (<GL2Draw> draw).ensure_fbo_size(tw, th, exact=not (<GL2Draw> draw).texture_fbo_depth_ok)
 
         if not depth_only:
             self.allocate_texture(premultiplied, tw, th, properties, allocate)
@@ -1451,16 +1452,18 @@ cdef class GLTexture(GL2Model):
         cdef GLTexture depth = self.depth_texture
         cdef TextureLoader loader = self.loader
         cdef GL2Draw draw = loader.draw
+        cdef GLuint source_fbo = draw.current_fbo
         glGetIntegerv(GL_VIEWPORT, viewport)
         if viewport[2] != self.texture_width or viewport[3] != self.texture_height or depth is None:
             raise RuntimeError("The refraction scratch target must match the scene's drawable resolution and depth.")
-        if loader.msaa_fbo and draw.current_fbo == loader.msaa_fbo:
+        # OpenGL ES can't copy depth with glCopyTexSubImage2D, even without MSAA.
+        if draw.gles or (loader.msaa_fbo and source_fbo == loader.msaa_fbo):
             if not loader.msaa_resolve_fbo:
                 glGenFramebuffers(1, &loader.msaa_resolve_fbo)
             prev_scissor = renpy.gl2.gl2draw.current_scissor
             renpy.gl2.gl2draw.set_scissor(None)
             try:
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, loader.msaa_fbo)
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, source_fbo)
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, loader.msaa_resolve_fbo)
                 glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.number, 0)
                 glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth.number, 0)
@@ -1471,8 +1474,7 @@ cdef class GLTexture(GL2Model):
                 glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
                 glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0)
             finally:
-                glBindFramebuffer(GL_FRAMEBUFFER, loader.msaa_fbo)
-                draw.current_fbo = loader.msaa_fbo
+                glBindFramebuffer(GL_FRAMEBUFFER, source_fbo)
                 renpy.gl2.gl2draw.set_scissor(prev_scissor)
             if mipmap:
                 glActiveTexture(GL_TEXTURE0)

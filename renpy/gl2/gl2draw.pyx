@@ -1283,13 +1283,16 @@ cdef class GL2Draw:
 
 
 
-    cdef void ensure_fbo_size(self, int width, int height):
-        # Large offscreen renders still need the full copy target and shared depth buffer.
-        if width <= self.fbo_width and height <= self.fbo_height:
+    cdef void ensure_fbo_size(self, int width, int height, bint exact=False):
+        if not exact:
+            width = max(width, self.fbo_width)
+            height = max(height, self.fbo_height)
+
+        width = min(width, self.texture_loader.max_texture_width)
+        height = min(height, self.texture_loader.max_texture_height)
+        if width == self.fbo_width and height == self.fbo_height:
             return
 
-        width = min(max(width, self.fbo_width), self.texture_loader.max_texture_width)
-        height = min(max(height, self.fbo_height), self.texture_loader.max_texture_height)
         cdef GLint previous
         glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous)
         glBindRenderbuffer(GL_RENDERBUFFER, self.color_renderbuffer)

@@ -959,6 +959,10 @@ init python:
         if (u_gltf_peel_first < 0.5 && gl_FragCoord.z <= texture(u_gltf_peel_previous, peel_uv).r + peel_epsilon) discard;
     """, fragment_550="""
         if (fragment_color.a <= 0.0) discard;
+        #ifdef GL_ES
+        // ANGLE's fixed-function depth can differ from the gl_FragCoord.z used to select this layer.
+        gl_FragDepth = gl_FragCoord.z;
+        #endif
         fragment_color = vec4(1.0);
     """)
 

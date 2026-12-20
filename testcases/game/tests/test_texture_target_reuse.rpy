@@ -100,14 +100,19 @@ init python:
         return new.number == numbers[0]
 
     def target_reuse__released():
-        """Returns whether cleanup still frees a target that nothing reused."""
+        """Track an unused HDR target and its depth texture through the pool's two-frame lifetime."""
         loader = renpy.display.draw.texture_loader
         loader.cleanup(flush=True)
         before = loader.get_texture_size()
         target = target_reuse__make("#f00")
+        allocated = loader.get_texture_size()
         target = None
         loader.cleanup()
-        return loader.get_texture_size() == before
+        pooled = loader.get_texture_size()
+        loader.cleanup()
+        retained = loader.get_texture_size()
+        loader.cleanup()
+        return before, allocated, pooled, retained, loader.get_texture_size()
 
 testsuite texture_target_reuse:
 
@@ -134,4 +139,7 @@ testsuite texture_target_reuse:
         assert eval not target_reuse__mismatch(case)
 
     testcase unused_storage_is_released:
-        assert eval target_reuse__released()
+        $ _before, _allocated, _pooled, _retained, _released = target_reuse__released()
+        assert eval _allocated[0] > _before[0] and _allocated[1] == _before[1] + 2
+        assert eval _pooled == _retained == _allocated
+        assert eval _released == _before

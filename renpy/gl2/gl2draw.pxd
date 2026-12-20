@@ -143,7 +143,7 @@ cdef class GL2Draw:
     cdef void create_default_vao(self) noexcept nogil
 
     cdef void change_fbo(self, GLuint fbo)
-    cdef void ensure_fbo_size(self, int width, int height)
+    cdef void ensure_fbo_size(self, int width, int height, bint exact=*)
 
     cdef void invalidate_depth(self)
 
