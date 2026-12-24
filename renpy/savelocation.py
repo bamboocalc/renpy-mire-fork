@@ -815,8 +815,8 @@ def init():
     # 1. User savedir.
     location_add(renpy.config.savedir)
 
-    # 2. Game-local savedir.
-    if (not renpy.mobile) and (not renpy.macapp):
+    # 2. Game-local savedir. Tests skip it, so the project's own persistent data neither leaks in nor takes their writes.
+    if (not renpy.mobile) and (not renpy.macapp) and (renpy.game.args.command != "test"):
         path = os.path.join(renpy.config.gamedir, "saves")
         location_add(path)
 
