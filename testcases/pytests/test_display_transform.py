@@ -57,6 +57,27 @@ def test_take_state_copies_only_uniforms_set_on_the_source(mocker) -> None:
     assert uniform_name not in copied.__dict__
 
 
+def test_take_state_copies_every_property_and_default() -> None:
+    """
+    Taking a whole state gives the target a value for every property, using the class default for
+    properties the source never set, even when the target had set them.
+    """
+
+    source = TransformState()
+    source.zoom = 2.0
+    source.perspective = False
+
+    target = TransformState()
+    target.alpha = 0.5
+    target.rotate = 45
+    target.take_state(source)
+
+    assert transform.property_defaults.keys() == transform.non_uniform_properties
+
+    for name in transform.non_uniform_properties:
+        assert target.__dict__[name] == getattr(source, name), name
+
+
 # Inheriting a chosen set of properties from a replaced transform.
 
 

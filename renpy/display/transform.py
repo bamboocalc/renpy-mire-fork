@@ -171,8 +171,9 @@ class TransformState(renpy.object.Object):
                 return RESET_STATE
 
         if inherit is None:
-            for k in non_uniform_properties:
-                d[k] = getattr(ts, k)
+            # Most properties are unset, and read their class defaults.
+            d.update(property_defaults)
+            d.update({k: v for k, v in src.items() if k in non_uniform_properties})
         else:
             for k in non_uniform_properties:
                 d[k] = getattr(ts if k in inherit else RESET_STATE, k)
@@ -1567,6 +1568,9 @@ gl_properties = set()
 # Properties copied unconditionally by TransformState.take_state.
 non_uniform_properties = set()
 
+# The default values of the properties in non_uniform_properties.
+property_defaults = {}
+
 
 def add_property(name, atl=any_object, default=None, diff=2):  # type: (str, Any, Any, int|None) -> None
     """
@@ -1578,6 +1582,7 @@ def add_property(name, atl=any_object, default=None, diff=2):  # type: (str, Any
 
     all_properties.add(name)
     non_uniform_properties.add(name)
+    property_defaults[name] = default
     setattr(TransformState, name, default)
     setattr(Transform, name, Proxy(name))
     renpy.atl.PROPERTIES[name] = atl
@@ -1609,6 +1614,7 @@ def add_uniform(name, uniform_type):
 
     uniforms.add(name)
     non_uniform_properties.discard(name)
+    property_defaults.pop(name, None)
 
 
 def add_gl_property(name):
