@@ -310,7 +310,8 @@ def load_build_info():
 
 def main():
 
-    gc.set_threshold(*renpy.config.gc_thresholds)
+    # Startup makes little garbage, and is followed by a full collection.
+    gc.set_threshold(0)
 
     renpy.game.exception_info = "Before loading the script."
 
