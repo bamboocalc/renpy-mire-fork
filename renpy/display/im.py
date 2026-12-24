@@ -144,6 +144,9 @@ class Cache:
         # Images dropped from preloading this tick because the cache was full.
         self.preload_dropped: set[ImageBase] = set()
 
+        # Images used by a model on the screen this tick. These are loaded and kept even if the cache is full.
+        self.shown: set[ImageBase] = set()
+
         # Incremented on full cache clear so in-flight decodes from before a reset aren't inserted.
         self.clear_generation: int = 0
 
@@ -309,6 +312,7 @@ class Cache:
             self.first_preload_in_tick = True
             self.added.clear()
             self.preload_dropped.clear()
+            self.shown.clear()
 
         if renpy.config.debug_image_cache:
             renpy.display.ic_log.write("----")
@@ -497,7 +501,8 @@ class Cache:
     def texture_ready(self, image: Any) -> bool:
         """
         Returns True when `image` can be bound without blocking on a decode or GPU upload.
-        Uncacheable, failed, or overfull-dropped images return True so callers fall back to demand load.
+        Uncacheable or failed images return True so callers fall back to demand load. This marks the
+        image as shown, so it is not evicted this tick, and preload_image queues it again if it was dropped.
         """
 
         if not isinstance(image, ImageBase) or not image.cache:
@@ -508,11 +513,21 @@ class Cache:
             return True
 
         with self.lock:
+            # This also keeps a worker from evicting a ready texture before the caller draws it.
+            self.shown.add(image)
+
             ce = self.cache.get(image)
             if ce is not None and ce.texture is not None:
                 return self._texture_loaded(ce.texture)
 
-            return image in self.preload_blacklist or image in self.preload_dropped
+            if image in self.preload_blacklist:
+                return True
+
+            if image in self.preload_dropped:
+                self.preload_dropped.discard(image)
+                self.added.discard(image)
+
+            return False
 
     def _get(self, image: "ImageBase", predict: bool = False, texture: bool = False, render: bool = False) -> Any:
         if render:
@@ -674,37 +689,103 @@ class Cache:
         if renpy.config.debug_image_cache:
             renpy.display.ic_log.write(f"Removed {ce.what!r}")
 
-    def cleanout(self) -> bool:
+    def eviction_order(self, ce: CacheEntry) -> tuple[int, int]:
+        """
+        Returns a key that sorts the entries to be evicted first to the front. The first item is 0 for entries
+        nothing has asked for since the last interaction, 1 for recent raw textures no render holds, 2 for other
+        entries from the last interaction, and 3 for entries that must be kept.
+        """
+
+        if ce.what in self.shown:
+            return 3, ce.time
+
+        if ce.time < self.time - 1:
+            return 0, ce.time
+
+        if isinstance(ce.what, UnoptimizedTexture) and sys.getrefcount(ce.texture) <= 2:
+            return 1, ce.time
+
+        # Prediction may not have reached an entry from the last interaction that is still wanted.
+        return (3 if ce.time == self.time else 2), ce.time
+
+    def cleanout(self, raw: bool = False) -> bool:
         """
         Cleans out the cache, if it's gotten too large. Returns True
         if the cache is smaller than the size limit, or False if it's
         bigger and we don't want to continue preloading.
+
+        `raw`
+            If True, makes room to preload raw textures, without evicting entries that may still be wanted.
         """
 
+        # Stopping short of the limit keeps each interaction from loading a raw texture only to evict another.
+        limit = self.cache_limit - (self.cache_limit // 32 if raw else 0)
+
         # If we're within the limit, return.
-        if self.get_total_size() <= self.cache_limit:
+        if self.get_total_size() <= limit:
             return True
 
         # If we're outside the cache limit, we need to go and start
         # killing off some of the entries until we're back inside it.
 
         with self.lock:
-            cache_values = list(self.cache.values())
+            cache_values = [(self.eviction_order(ce), ce) for ce in self.cache.values()]
 
-        for ce in sorted(cache_values, key=lambda a: a.time):
-            if ce.time == self.time:
+        cache_values.sort(key=lambda a: a[0])
+
+        # The size of the ordinary images. Raw textures reload without delaying a frame, so they can't use this share.
+        image_size = sum(ce.size() for _, ce in cache_values if not isinstance(ce.what, UnoptimizedTexture))
+        image_share = self.cache_limit // 16
+
+        for (group, ce_time), ce in cache_values:
+            if group == 3 or (raw and (group == 2 or ce_time == self.time)):
                 # If we're bigger than the limit, and there's nothing
                 # to remove, we should stop the preloading right away.
                 return False
+
+            if not isinstance(ce.what, UnoptimizedTexture):
+                if image_size <= image_share:
+                    continue
+
+                image_size -= ce.size()
 
             # Otherwise, kill off the given cache entry.
             self.kill(ce)
 
             # If we're in the limit, we're done.
-            if self.get_total_size() <= self.cache_limit:
-                break
+            if self.get_total_size() <= limit:
+                return True
 
-        return True
+        return False
+
+    def drop_preloads(self, raw: bool = False):
+        """
+        Drops queued images the cache has no room for, or only the raw textures if `raw` is True. Images that
+        are being shown stay queued, and move to the front.
+        """
+
+        with self.lock:
+            dropped = [
+                i for i in self.preloads if i not in self.shown and (not raw or isinstance(i, UnoptimizedTexture))
+            ]
+
+            if renpy.config.debug_image_cache:
+                for i in dropped:
+                    renpy.display.ic_log.write(f"Overfull {i!r}")
+
+            self.preload_dropped.update(dropped)
+            self.preloads[:] = [i for i in self.preloads if i not in self.preload_dropped]
+            self.preloads.sort(key=lambda i: i not in self.shown)
+
+    def make_preload_room(self):
+        """
+        Evicts entries to make room for the queued images, and drops the ones that do not fit.
+        """
+
+        if not self.cleanout():
+            self.drop_preloads()
+        elif any(isinstance(i, UnoptimizedTexture) for i in self.preloads) and not self.cleanout(raw=True):
+            self.drop_preloads(raw=True)
 
     def flush_file(self, fn: str):
         """
@@ -864,16 +945,7 @@ class Cache:
         the queue for a later pass.
         """
 
-        if not self.cleanout():
-            with self.lock:
-                if renpy.config.debug_image_cache:
-                    for i in self.preloads:
-                        renpy.display.ic_log.write(f"Overfull {i!r}")
-
-                self.preload_dropped.update(self.preloads)
-                self.preloads.clear()
-
-            return
+        self.make_preload_room()
 
         with self.lock:
             if not self.preloads:
@@ -903,18 +975,12 @@ class Cache:
                 break
 
             if has_work and slots > 0:
-                if not self.cleanout():
-                    with self.lock:
-                        if renpy.config.debug_image_cache:
-                            for image in self.preloads:
-                                renpy.display.ic_log.write(f"Overfull {image!r}")
-                        self.preload_dropped.update(self.preloads)
-                        self.preloads.clear()
-                else:
-                    with self.lock:
-                        count = min(len(self.preloads), slots)
-                        batch = self.preloads[:count]
-                        del self.preloads[:count]
+                self.make_preload_room()
+
+                with self.lock:
+                    count = min(len(self.preloads), slots)
+                    batch = self.preloads[:count]
+                    del self.preloads[:count]
 
             if batch:
                 for image in batch:

@@ -77,6 +77,91 @@ def test_diagnostics_distinguish_reuse_decode_and_eviction(mocker, cache):
     assert snapshot["entries"]
 
 
+def fill_cache(mocker, cache, draw):
+    """
+    Caches an old image, a recent image, a raw texture a render holds, and an idle raw texture that was only
+    predicted, in that order. Returns them with the held texture, and a list that records evictions.
+    """
+
+    mocker.patch.object(renpy.config, "cache_surfaces", False)
+    old, image = im.Null((1, 0, 0, 255)), im.Null((2, 0, 0, 255))
+    shown, idle = (im.unoptimized_texture(im.Null((i, 0, 0, 255))) for i in (3, 4))
+
+    cache.get(old, texture=True)
+    cache.time += 1
+    cache.get(image, texture=True)
+    held = cache.get(shown, texture=True)
+    cache.get(idle, texture=True)
+    cache.time += 1
+
+    # The mock's record of its calls holds the textures.
+    draw.reset_mock()
+
+    evicted = []
+    kill = cache.kill
+    mocker.patch.object(cache, "kill", side_effect=lambda ce: (evicted.append(ce.what), kill(ce)))
+    return old, image, shown, idle, held, evicted
+
+
+def test_cleanout_evicts_idle_raw_textures_before_wanted_images(mocker, cache, draw):
+    """
+    After entries nothing wants, a raw texture nothing draws is evicted before an image from the last
+    interaction, which would delay a frame if prediction still wanted it. A raw texture a render holds is last.
+    """
+
+    old, image, shown, idle, _held, evicted = fill_cache(mocker, cache, draw)
+    cache.cache_limit = 0
+
+    assert cache.cleanout()
+    assert evicted == [old, idle, image, shown]
+
+
+def test_raw_preloads_stop_short_of_a_full_cache(mocker, cache, draw):
+    """
+    Preloading raw textures stops just short of the limit, and does not evict an image from the last
+    interaction or a raw texture predicted in this one to make room. Ordinary images stay queued.
+    """
+
+    old, _image, _shown, idle, _held, evicted = fill_cache(mocker, cache, draw)
+    cache.cache[idle].time = cache.time
+    raw, ordinary = im.unoptimized_texture(im.Null((5, 0, 0, 255))), im.Null((6, 0, 0, 255))
+    cache.preloads[:] = [raw, ordinary]
+
+    # The cache is full, but not over its limit. The old images are more than their share of it.
+    cache.cache_limit = 32
+    mocker.patch.object(cache, "get_total_size", return_value=32)
+    mocker.patch.object(im.CacheEntry, "size", return_value=8)
+    cache.make_preload_room()
+
+    assert evicted == [old]
+    assert cache.preloads == [ordinary]
+    assert cache.preload_dropped == {raw}
+
+
+def test_cleanout_keeps_a_texture_a_model_found_ready(mocker, cache, draw):
+    """A worker evicted a texture between a model finding it ready and drawing it, so the frame decoded it again."""
+
+    _old, _image, _shown, idle, _held, evicted = fill_cache(mocker, cache, draw)
+    mocker.patch.object(cache, "_texture_loaded", return_value=True)
+    cache.time += 1
+    assert cache.texture_ready(idle)
+    cache.cache_limit = 0
+    cache.cleanout()
+
+    assert idle not in evicted and idle in cache.cache
+
+
+def test_raw_textures_cannot_evict_the_image_share(mocker, cache, draw):
+    """Ordinary images that fit in their share of the cache are kept, even when old, if raw textures overfill it."""
+
+    _old, _image, shown, idle, _held, evicted = fill_cache(mocker, cache, draw)
+    cache.cache_limit = 32
+    mocker.patch.object(cache, "get_total_size", return_value=33)
+
+    assert not cache.cleanout()
+    assert evicted == [idle, shown]
+
+
 def visible_rects(render, xo=0, yo=0):
     """
     Returns the (x, y, width, height) of every surface blitted anywhere under a render, in the render's
@@ -740,7 +825,7 @@ def test_texture_ready_tracks_gpu_upload_and_fallbacks(cache, draw):
     second.loaded = True
     assert cache.texture_ready(tiled_image)
 
-    # Uncacheable, blacklisted, and overfull-dropped images fall back to demand load instead of stalling forever.
+    # Uncacheable and blacklisted images fall back to demand load instead of stalling forever.
     assert cache.texture_ready(im.Null(cache=False))
     failed = im.Null((7, 8, 9, 255))
     cache.preload_blacklist.add(failed)
@@ -749,6 +834,13 @@ def test_texture_ready_tracks_gpu_upload_and_fallbacks(cache, draw):
     dropped = im.Null((10, 11, 12, 255))
     cache.cache_limit = 1
     cache.get(im.Null((13, 14, 15, 255)), texture=True)
+    cache.preload_image(dropped)
+    cache._preload_thread_pass_serial()
+    assert dropped in cache.preload_dropped
+
+    # A model asking for an image the full cache dropped gets it from a worker, not by blocking the frame.
+    draw.load_texture.side_effect = lambda *args, **kwargs: tex
+    assert not cache.texture_ready(dropped)
     cache.preload_image(dropped)
     cache._preload_thread_pass_serial()
     assert cache.texture_ready(dropped)
