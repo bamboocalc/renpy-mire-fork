@@ -24,6 +24,17 @@ versions of Ren'Py.
 The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 
 
+.. _incompatible-8.6.3:
+
+8.6.3
+-----
+
+**Save Names** :func:`FileSaveName` removes square-bracket interpolations from the save name it returns, so bracketed
+text in a save name is not shown. A game that relied on a save name like ``"Chapter [chapter]"`` being interpolated
+when it is shown should interpolate the name before saving, or show ``FileSaveName(slot, brackets=True)``, which
+returns the save name as it was saved, in a text displayable that is not given ``substitute False``.
+
+
 .. _incompatible-8.6.2:
 
 8.6.2

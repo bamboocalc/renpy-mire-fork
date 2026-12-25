@@ -75,6 +75,31 @@ The Question has been translated into Arabic with an RTL layout.
 Fixes
 -----
 
+:func:`FileSaveName` returns the save name with square-bracket interpolations removed, so the save and load screens
+of existing games show a save name that contains square brackets without the bracketed text, instead of interpolating
+it, which raised an error when the brackets did not name a variable. The save and load screens of new games call it with
+``brackets=True`` and show the result with ``substitute False``, so the whole save name is shown, and it is not
+translated there. See :ref:`incompatible-8.6.3`.
+
+A touch that the system cancels, such as one a web browser takes over to zoom the page, is not treated as a click,
+instead of activating the button under the finger or advancing dialogue. To detect this, the ``FINGERCANCELED``
+event is enabled by default, so the event methods of creator-defined displayables receive it. See
+:doc:`pygame_events`.
+
+In a screen that contains ``transclude``, ``use screen as name`` assigns ``name`` when the screen is itself used
+with a block, instead of leaving it unset, which raised a NameError or picked up a variable of the same name.
+
+An undefined name used in a method of a class whose ``__getattr__`` raises something other than AttributeError is
+reported as a NameError, instead of the error report itself failing with that other exception.
+
+Fixed a crash that occasionally occured while stopping a movie.
+
+Autosaves happen while something on screen animates every frame, such as a looping transform, a movie, or
+particles, instead of being skipped because their screenshot timed out.
+
+Each check for new events asks the operating system for input once, instead of asking again for every queued event,
+which could slow the game down during fast mouse or controller input.
+
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
 
 The cursor drawn by :var:`config.mouse_displayable`, and the hover state of buttons, keep up with the mouse while other
