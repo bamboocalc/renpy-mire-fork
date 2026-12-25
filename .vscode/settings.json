@@ -52,6 +52,7 @@
         "renpy/display/render.pyi": true,
         "renpy/encryption.pyi": true,
         "renpy/gl2/assimp.pyi": true,
+        "renpy/gl2/canvas.pyi": true,
         "renpy/gl2/gl2draw.pyi": true,
         "renpy/gl2/gl2mesh.pyi": true,
         "renpy/gl2/gl2mesh2.pyi": true,
