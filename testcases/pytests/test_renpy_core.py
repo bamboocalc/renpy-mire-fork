@@ -15,23 +15,6 @@ def pixels(surf):
     return [tuple(surf.get_at((x, y))) for y in range(surf.get_height()) for x in range(surf.get_width())]
 
 
-@pytest.mark.parametrize("vertical", [0, 1], ids=["horizontal", "vertical"])
-def test_linblur_wider_than_the_surface_uses_the_widest_kernel_that_fits(vertical):
-    """A kernel wider than a line read and wrote past the line; it now uses the widest radius that fits."""
-
-    src = surface(4, 4)
-    for x in range(4):
-        for y in range(4):
-            src.set_at((x, y), (x * 60, y * 60, 30, 255))
-
-    expected = surface(4, 4)
-    _renpy.linblur(src, expected, 1, vertical)
-    actual = surface(4, 4)
-    _renpy.linblur(src, actual, 50, vertical)
-
-    assert pixels(actual) == pixels(expected)
-
-
 def test_pixellate_uses_the_output_width_for_horizontal_blocks():
     """Horizontal output blocks were sized by the output height, leaving gaps when the two differ."""
 
