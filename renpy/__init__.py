@@ -274,6 +274,7 @@ name_blacklist = {
     "renpy.gl2.assimp._late_rendered",
     "renpy.gl2.assimp.__pyx_unpickle_Enum",  # Cython's generated memoryview helper has no reload state.
     "renpy.gl2.gl2mesh.dead_buffers",
+    "renpy.gl2.canvas.__pyx_unpickle_Enum",
     "renpy.gl2.gl2draw.default_position",
     "renpy.asynctask.default_runner",
     "renpy.asynctask._sync_state",
@@ -588,6 +589,7 @@ def import_all():
     import renpy.gl2.assimp
     import renpy.gl2.gltf
     import renpy.gl2.gltfscene
+    import renpy.gl2.canvas
 
     import renpy.minstore
     import renpy.defaultstore
