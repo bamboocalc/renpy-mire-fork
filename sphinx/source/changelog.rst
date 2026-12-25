@@ -126,6 +126,12 @@ particles, instead of being skipped because their screenshot timed out.
 Each check for new events asks the operating system for input once, instead of asking again for every queued event,
 which could slow the game down during fast mouse or controller input.
 
+A :func:`Layer` that hasn't been shown can be rendered, such as with :func:`renpy.render_to_surface`, and displays the
+current contents of the layer, instead of raising an AttributeError.
+
+On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
+every 15 milliseconds, instead of up to twice for every script file.
+
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
 
 The cursor drawn by :var:`config.mouse_displayable`, and the hover state of buttons, keep up with the mouse while other
