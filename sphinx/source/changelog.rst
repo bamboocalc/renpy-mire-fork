@@ -94,6 +94,21 @@ reported as a NameError, instead of the error report itself failing with that ot
 
 Fixed a crash that occasionally occured while stopping a movie.
 
+Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
+corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
+subsampling.
+
+On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
+browsers that use the wasm decoder (see :var:`config.webaudio_required_types`), such as Safari.
+
+:func:`im.Blur` correctly blurs small images, and images cropped with :func:`im.Crop`, instead of reading and
+writing memory outside the image, which could crash the game or blur the wrong pixels. Very large blur radii are
+capped at 4096.
+
+When self-voicing falls back to the system speech command, auto-forward and ``{nw}`` continue once speech ends.
+On Windows, lines containing quotes are spoken, and spoken text can't run commands. On Linux, lines starting with a
+dash are spoken.
+
 Autosaves happen while something on screen animates every frame, such as a looping transform, a movie, or
 particles, instead of being skipped because their screenshot timed out.
 
