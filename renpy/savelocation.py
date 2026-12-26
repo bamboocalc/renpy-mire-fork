@@ -785,9 +785,6 @@ def quit():
     global quit_scan_thread
     global scan_thread
 
-    if hasattr(renpy, "loadsave") and hasattr(renpy.loadsave, "wait_pending_saves"):
-        renpy.loadsave.wait_pending_saves()
-
     with scan_thread_condition:
         quit_scan_thread = True
         scan_thread_condition.notify_all()
@@ -795,6 +792,9 @@ def quit():
     if scan_thread is not None:
         scan_thread.join()
         scan_thread = None
+
+    if hasattr(renpy, "loadsave") and hasattr(renpy.loadsave, "wait_pending_saves"):
+        renpy.loadsave.wait_pending_saves()
 
 
 def init():

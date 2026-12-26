@@ -366,6 +366,16 @@ cdef class Mesh3(Mesh):
 
         return rv
 
+    def _attribute_digest(Mesh3 self):
+        """Compare imported vertex attributes without expanding them into Python floats."""
+        import hashlib
+        cdef Py_ssize_t size = <Py_ssize_t> self.points * self.layout.stride * sizeof(float)
+        if not size:
+            return None
+        if self.attribute == NULL or self.points > self.allocated_points or size < 0:
+            raise ValueError("Invalid mesh attributes.")
+        return hashlib.sha256((<char *> self.attribute)[:size]).digest()
+
     def get_points(Mesh3 self):
         """
         Returns the points that make up this mesh as tuples.

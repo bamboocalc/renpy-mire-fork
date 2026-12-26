@@ -602,6 +602,20 @@ def test_background_save_commits_zip_and_waits_on_readers(mocker, tmp_path):
         assert archive.read("signatures") == b"sig"
         assert archive.read("extra_info") == b"bg"
 
+    location.save = mocker.Mock(side_effect=OSError("disk full"))
+    renpy.loadsave.save("failed")
+    failure = renpy.loadsave._pending_saves[-1]
+    assert isinstance(failure.exception(timeout=5), OSError)
+    mocker.patch.object(renpy.loadsave, "autosave_thread", threading.current_thread())
+    renpy.loadsave.wait_pending_saves()
+    renpy.loadsave.autosave_thread = None
+    location.save = slow_save
+    renpy.loadsave.save("slot")
+    with pytest.raises(OSError, match="disk full"):
+        renpy.loadsave.list_slots()
+    assert renpy.loadsave.list_slots() == ["slot"]
+    assert not renpy.loadsave._pending_saves
+
 
 def test_encode_screenshot_skips_smoothscale_at_target_size(mocker):
     """GPU-downscaled screenshots already at target size skip CPU smoothscale."""

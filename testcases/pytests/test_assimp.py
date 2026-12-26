@@ -1627,6 +1627,18 @@ def test_scene_predicts_masked_and_unmasked_shaders_at_rest_and_in_motion(mocker
     assert {"renpy.gltf.unlit", "renpy.gltf.sample_jitter", "renpy.gltf.alpha_to_coverage"} in combinations
 
 
+def test_attribute_digest_distinguishes_coincident_vertices():
+    from renpy.gl2.gl2mesh import TEXTURE_LAYOUT
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    mesh = Mesh3(TEXTURE_LAYOUT, 2, 0)
+    mesh.set_geometry_data([0.0] * 6)
+    mesh.set_attribute_data([0.0, 0.0, 1.0, 1.0])
+    digest = mesh._attribute_digest()
+    mesh.set_attribute_data([1.0, 1.0, 0.0, 0.0])
+    assert mesh._attribute_digest() != digest
+
+
 def test_preprocessed_geometry_true_clears_fast_flags_without_hash(mocker):
     """Setting gltf_preprocessed_geometry = True skips SHA-256 hashing on load."""
     import hashlib

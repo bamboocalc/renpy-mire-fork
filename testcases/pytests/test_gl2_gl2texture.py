@@ -377,3 +377,53 @@ def test_ready_one_texture_uploads_urgent_texture_when_not_expensive(loader, moc
 
     assert loader.ready_one_texture() is False
     non_urgent.load.assert_not_called()
+
+
+@pytest.mark.parametrize("elapsed, expected", [(0.001, ["s1", "s2", "worker"]), (0.003, ["s1"])])
+def test_ready_one_texture_pumps_small_uploads_before_worker(loader, mocker, elapsed, expected):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    order = []
+    mocker.patch.object(renpy, "linux", True)
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 0)
+    module = renpy.gl2.gl2texture
+    mocker.patch.object(module, "time", SimpleNamespace(perf_counter=lambda: elapsed if order else 0.0))
+    worker = SimpleNamespace(submit=lambda tex: (order.append("worker"), Future())[1])
+    mocker.patch.object(module, "_SurfaceUploadWorker", return_value=worker)
+
+    for i in (1, 2):
+        small = Texture((64, 64), loader)
+        small.from_surface(renpy.display.pgrender.surface((64, 64), True), {"mipmap": False})
+        mocker.patch.object(
+            small, "load",
+            side_effect=lambda partial=False, n=i, t=small: (order.append(f"s{n}"), setattr(t, "loaded", True)),
+        )
+
+    big = Texture((1024, 1024), loader)
+    big.from_surface(renpy.display.pgrender.surface((1024, 1024), True), {"mipmap": False})
+    mocker.patch.object(big, "load", side_effect=lambda partial=False: order.append("sync"))
+
+    assert loader.ready_one_texture() is True
+    assert order == expected
+
+
+def test_upload_queue_reorders_without_retaining_or_rescanning_textures(loader, mocker):
+    import gc
+    import weakref
+
+    queue = renpy.gl2.gl2texture._TextureUploadQueue()
+    textures = [Texture((i, i), loader) for i in range(1, 10)]
+    for tex in textures:
+        mocker.spy(tex, "_upload_priority")
+        queue.add(tex)
+    queue.discard(textures[0])
+    abandoned = Texture((1, 1), loader)
+    queue.add(abandoned)
+    ref = weakref.ref(abandoned)
+    del abandoned
+    gc.collect()
+    assert ref() is None
+    assert [queue.pop_next() for _ in range(8)] == textures[1:]
+    assert queue.pop_next() is None
+    assert all(tex._upload_priority.call_count == 1 for tex in textures)

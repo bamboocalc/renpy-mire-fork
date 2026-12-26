@@ -177,16 +177,27 @@ def _get_save_executor():
 
 
 def wait_pending_saves():
-    """Block until any queued background save writes finish."""
+    """Wait for queued writes and report each failure once."""
+    if threading.current_thread() is autosave_thread:
+        # Autosave suppresses its own errors. Leave manual save failures for the foreground.
+        from concurrent.futures import wait
+
+        with _save_lock:
+            pending = list(_pending_saves)
+        wait(pending)
+        return
+
     while True:
         with _save_lock:
             if not _pending_saves:
                 return
-            pending = list(_pending_saves)
-        for fut in pending:
+            fut = _pending_saves[0]
+        try:
             fut.result()
-        with _save_lock:
-            _pending_saves[:] = [f for f in _pending_saves if not f.done()]
+        finally:
+            with _save_lock:
+                if fut.done() and _pending_saves and _pending_saves[0] is fut:
+                    _pending_saves.pop(0)
 
 
 class SaveRecord(object):
@@ -427,7 +438,10 @@ def _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, ori
         try:
             executor = _get_save_executor()
             with _save_lock:
-                _pending_saves[:] = [f for f in _pending_saves if not f.done()]
+                # Keep failed writes until a reader or shutdown observes the error.
+                _pending_saves[:] = [
+                    f for f in _pending_saves if not f.done() or f.cancelled() or f.exception() is not None
+                ]
                 fut = executor.submit(_commit_background)
                 _pending_saves.append(fut)
             clear_slot(slotname)

@@ -1601,6 +1601,8 @@ cdef class GL2Draw:
 
         try:
             pygame.display.flip()
+            if self.texture_loader is not None and os.environ.get("SDL_VIDEODRIVER") == "offscreen":
+                self.texture_loader.pace_frame()
         except pygame.error as e:
             renpy.display.log.write("Flip failed %r", e)
             renpy.game.interface.display_reset = True

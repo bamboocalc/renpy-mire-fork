@@ -38,6 +38,7 @@ import threading
 import time
 import collections
 import weakref
+import heapq
 import math
 from concurrent.futures import ThreadPoolExecutor
 
@@ -147,19 +148,29 @@ def rtt_storage_bytes(key):
 
 
 class _TextureUploadQueue:
-    """Weak pending-upload set that finishes in-progress chunks first, then smallest textures."""
+    """Weak priority queue with FIFO ties. New tickets invalidate older priorities."""
 
     def __init__(self):
-        self.pending = weakref.WeakSet()
+        self.pending = weakref.WeakKeyDictionary()
+        self.heap = []
+        self.ticket = 0
         self.lock = threading.Lock()
 
-    def add(self, tex):
+    def add(self, tex, only_pending=False):
         with self.lock:
-            self.pending.add(tex)
+            if only_pending and tex not in self.pending:
+                return
+            self.ticket += 1
+            entry = (tex._upload_priority(), self.ticket, weakref.ref(tex))
+            self.pending[tex] = entry
+            heapq.heappush(self.heap, entry)
+            if len(self.heap) > 2 * len(self.pending) + 64:
+                self.heap = list(self.pending.values())
+                heapq.heapify(self.heap)
 
     def discard(self, tex):
         with self.lock:
-            self.pending.discard(tex)
+            self.pending.pop(tex, None)
 
     def __len__(self):
         with self.lock:
@@ -167,21 +178,14 @@ class _TextureUploadQueue:
 
     def pop_next(self):
         with self.lock:
-            best = None
-            best_key = None
-            loaded = []
-            for tex in self.pending:
-                if tex.loaded:
-                    loaded.append(tex)
-                    continue
-                key = tex._upload_priority()
-                if best_key is None or key < best_key:
-                    best, best_key = tex, key
-            for tex in loaded:
-                self.pending.discard(tex)
-            if best is not None:
-                self.pending.discard(best)
-            return best
+            while self.heap:
+                entry = heapq.heappop(self.heap)
+                tex = entry[2]()
+                if tex is not None and self.pending.get(tex) is entry:
+                    del self.pending[tex]
+                    if not tex.loaded:
+                        return tex
+            return None
 
 
 cdef class _SurfaceUploadWorker:
@@ -289,6 +293,10 @@ cdef class TextureLoader:
         self.client_wait_sync = NULL
         self.wait_sync = NULL
         self.delete_sync = NULL
+        self.flip_fences[0] = NULL
+        self.flip_fences[1] = NULL
+        self.flip_fence_head = 0
+        self.flip_fence_count = 0
         self.msaa_fbo = 0
         self.msaa_resolve_fbo = 0
         self.msaa_cache = collections.OrderedDict()
@@ -328,6 +336,7 @@ cdef class TextureLoader:
         # Core OpenGL ES 3.2 does not guarantee renderable RGBA16F without a color-buffer float extension.
         self.hdr_targets = ((not self.draw.gles and (major, minor) >= (3, 0)) or
             bool({"GL_EXT_color_buffer_float", "GL_EXT_color_buffer_half_float"} & extensions))
+        self.free_flip_fences()
         self.surface_storage = NULL
         self.fence_sync = NULL
         self.client_wait_sync = NULL
@@ -390,6 +399,10 @@ cdef class TextureLoader:
         self.client_wait_sync = NULL
         self.wait_sync = NULL
         self.delete_sync = NULL
+        self.flip_fences[0] = NULL
+        self.flip_fences[1] = NULL
+        self.flip_fence_head = 0
+        self.flip_fence_count = 0
 
         self.msaa_fbo = 0
         self.msaa_resolve_fbo = 0
@@ -511,12 +524,48 @@ cdef class TextureLoader:
             self.upload_worker = None
         self.upload_unavailable = False
 
+    cdef void free_flip_fences(TextureLoader self):
+        cdef int i
+        cdef void *old
+        if self.delete_sync != NULL and SDL_GL_GetCurrentContext() != NULL:
+            for i in range(self.flip_fence_count):
+                old = self.flip_fences[(self.flip_fence_head + i) & 1]
+                if old != NULL:
+                    self.delete_sync(old)
+        self.flip_fences[0] = NULL
+        self.flip_fences[1] = NULL
+        self.flip_fence_head = 0
+        self.flip_fence_count = 0
+
+    def pace_frame(TextureLoader self):
+        """Keep at most two frames queued on headless offscreen drivers without swapchain backpressure."""
+        if (self.fence_sync == NULL or self.client_wait_sync == NULL
+                or self.delete_sync == NULL or SDL_GL_GetCurrentContext() == NULL):
+            return
+        cdef void *fence = self.fence_sync(SYNC_GPU_COMMANDS_COMPLETE, 0)
+        if fence == NULL:
+            return
+        cdef void *old
+        cdef ClientWaitSyncFn client_wait_sync = self.client_wait_sync
+        cdef DeleteSyncFn delete_sync = self.delete_sync
+        if self.flip_fence_count == 2:
+            old = self.flip_fences[self.flip_fence_head]
+            with nogil:
+                client_wait_sync(old, SYNC_FLUSH_COMMANDS_BIT, 2000000000)
+                delete_sync(old)
+            self.flip_fences[self.flip_fence_head] = fence
+            self.flip_fence_head = (self.flip_fence_head + 1) & 1
+        else:
+            self.flip_fences[(self.flip_fence_head + self.flip_fence_count) & 1] = fence
+            self.flip_fence_count += 1
+
     def quit(self):
         """
         Gets rid of this TextureLoader.
         """
 
         self.stop_uploads()
+        self.free_flip_fences()
         self.shadow_cache.clear()
         self.environment_cache.clear()
         self.free_msaa()
@@ -850,38 +899,50 @@ cdef class TextureLoader:
                 return False
             self.finish_upload(wait=False)
 
-        cdef GLTexture tex = self.texture_load_queue.pop_next()
-        if tex is None:
-            if self.free_list or self.recyclable_rtts:
-                self.cleanup(renpy.config.texture_free_chunk_size, expire_pool=False)
-            return False
-
-        cdef Py_ssize_t pixels = <Py_ssize_t> tex.width * <Py_ssize_t> tex.height
         cdef Py_ssize_t chunk_size = max(0, renpy.config.texture_upload_chunk_size)
         cdef Py_ssize_t worker_threshold = 8 * 1024 * 1024 if chunk_size else 256 * 1024
+        cdef double deadline = time.perf_counter() + 0.002
+        cdef bint uploaded_any = False
+        cdef GLTexture tex
+        cdef Py_ssize_t pixels
 
-        if (not self.upload_unavailable and not self.draw.gles and (renpy.windows or renpy.linux)
-            and tex.surface is not None and not tex.uploading and pixels >= worker_threshold
-            and (tex.properties.get("premultiplied", False) or tex.surface.opaque
-                 or not tex.properties.get("srgb", False))):
-            if self.upload_worker is None:
-                self.upload_worker = _SurfaceUploadWorker()
-            self.upload_future = self.upload_worker.submit(tex)
-            if self.upload_future is not None:
-                self.upload_texture = tex
+        while True:
+            tex = self.texture_load_queue.pop_next()
+            if tex is None:
+                if not uploaded_any and (self.free_list or self.recyclable_rtts):
+                    self.cleanup(renpy.config.texture_free_chunk_size, expire_pool=False)
+                return uploaded_any
+
+            pixels = <Py_ssize_t> tex.width * <Py_ssize_t> tex.height
+
+            if (not self.upload_unavailable and not self.draw.gles and (renpy.windows or renpy.linux)
+                and tex.surface is not None and not tex.uploading and pixels >= worker_threshold
+                and (tex.properties.get("premultiplied", False) or tex.surface.opaque
+                     or not tex.properties.get("srgb", False))):
+                if self.upload_worker is None:
+                    self.upload_worker = renpy.gl2.gl2texture._SurfaceUploadWorker()
+                self.upload_future = self.upload_worker.submit(tex)
+                if self.upload_future is not None:
+                    self.upload_texture = tex
+                    return True
+                self.upload_unavailable = True
+
+            if (not getattr(renpy.game.interface, "tasks_expensive", True) and not chunk_size
+                    and not tex.uploading and tex.compressed is None and pixels >= 256 * 1024
+                    and not tex.urgent):
+                self.texture_load_queue.add(tex)
+                return uploaded_any
+
+            tex.load(partial=True)
+            uploaded_any = True
+            if not tex.loaded:
+                self.texture_load_queue.add(tex)
                 return True
-            self.upload_unavailable = True
-
-        if (not getattr(renpy.game.interface, "tasks_expensive", True) and not chunk_size
-                and not tex.uploading and tex.compressed is None and pixels >= 256 * 1024
-                and not tex.urgent):
-            self.texture_load_queue.add(tex)
-            return False
-
-        tex.load(partial=True)
-        if not tex.loaded:
-            self.texture_load_queue.add(tex)
-        return True
+            # Keep pumping small sync uploads within 2ms so they don't leave the upload worker idle for a frame.
+            if self.upload_unavailable or self.draw.gles or not (renpy.windows or renpy.linux) or pixels >= worker_threshold:
+                return True
+            if time.perf_counter() >= deadline:
+                return True
 
     def finish_upload(self, bint wait=True):
         if self.upload_future is None:
@@ -971,7 +1032,7 @@ cdef class GLTexture(GL2Model):
 
         # True if the texture has been loaded into OpenGL, False otherwise.
         self.loaded = False
-        self.urgent = False
+        self._urgent = False
 
         # Used for loading surfaces.
         self.surface = None
@@ -1034,6 +1095,16 @@ cdef class GLTexture(GL2Model):
 
     cdef bint has_mipmaps(self):
         return self.properties["mipmap"]
+
+    @property
+    def urgent(self):
+        return self._urgent
+
+    @urgent.setter
+    def urgent(self, value):
+        if self._urgent != value:
+            self._urgent = value
+            self.loader.texture_load_queue.add(self, only_pending=True)
 
     def _upload_priority(GLTexture self):
         """Prioritize an already-started chunked upload, then the cheapest GPU transfer."""
@@ -1698,7 +1769,8 @@ cdef class GLTexture(GL2Model):
                     immutable=immutable, worker=True)
                 glBindTexture(GL_TEXTURE_2D, premultiplied)
 
-                if not renpy.emscripten and not draw.angle and (renpy.mobile or renpy.config.texture_upload_use_pbo):
+                # On Linux Mesa, the shared worker stalls far less with PBOs; main-thread uploads follow config.
+                if not renpy.emscripten and not draw.angle and (renpy.mobile or renpy.linux or renpy.config.texture_upload_use_pbo):
                     with nogil:
                         glGenBuffers(1, &pixel_buffer)
                         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)

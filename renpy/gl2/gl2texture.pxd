@@ -85,6 +85,11 @@ cdef class TextureLoader:
     cdef ClientWaitSyncFn client_wait_sync
     cdef WaitSyncFn wait_sync
     cdef DeleteSyncFn delete_sync
+    cdef void *flip_fences[2]
+    cdef int flip_fence_head
+    cdef int flip_fence_count
+
+    cdef void free_flip_fences(TextureLoader self)
 
     # Reusable multisample framebuffers for render-to-texture MSAA targets.
     cdef GLuint msaa_fbo
@@ -140,7 +145,7 @@ cdef class GLTexture(GL2Model):
     cdef public bint loaded
 
     # True once a visible render needs this texture now (skips non-expensive deferral).
-    cdef public bint urgent
+    cdef bint _urgent
 
     # The loader generation the texture number was created in.
     cdef public unsigned long long generation

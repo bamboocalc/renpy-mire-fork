@@ -120,6 +120,7 @@ class Cache:
 
         # A list of Image objects that we want to preload.
         self.preloads: list[ImageBase] = []
+        self._preload_order_dirty = True
 
         # False if this is not the first preload in this tick.
         self.first_preload_in_tick = True
@@ -536,6 +537,8 @@ class Cache:
 
         with self.lock:
             # This also keeps a worker from evicting a ready texture before the caller draws it.
+            if image not in self.shown and image in self.added:
+                self._preload_order_dirty = True
             self.shown.add(image)
 
             ce = self.cache.get(image)
@@ -802,7 +805,7 @@ class Cache:
 
             self.preload_dropped.update(dropped)
             self.preloads[:] = [i for i in self.preloads if i not in self.preload_dropped]
-            self.preloads.sort(key=lambda i: (i not in self.shown, isinstance(i, UnoptimizedTexture)))
+            self.preloads.sort(key=lambda i: i not in self.shown)
 
     def make_preload_room(self):
         """
@@ -811,7 +814,11 @@ class Cache:
 
         if not self.cleanout():
             self.drop_preloads()
-        elif any(isinstance(i, UnoptimizedTexture) for i in self.preloads) and not self.cleanout(raw=True):
+        elif (
+            self.get_total_size() > self.cache_limit - self.cache_limit // 32
+            and any(isinstance(i, UnoptimizedTexture) for i in self.preloads)
+            and not self.cleanout(raw=True)
+        ):
             self.drop_preloads(raw=True)
 
     def flush_file(self, fn: str):
@@ -868,6 +875,8 @@ class Cache:
                 return
             else:
                 self.added.add(im)
+                if im in self.shown:
+                    self._preload_order_dirty = True
                 self.preloads.append(im)
                 in_cache = False
 
@@ -966,22 +975,14 @@ class Cache:
             wake_texture_upload()
 
     def _pop_preloads(self, count: int) -> list["ImageBase"]:
-        """Pop up to `count` preloads: shown first, then 2D images, then 3D raw textures (FIFO within each tier)."""
+        """Pop up to `count` preloads: shown first, then FIFO so newly requested 3D textures aren't starved."""
         if count <= 0 or not self.preloads:
             return []
-        shown = []
-        images_2d = []
-        raw_3d = []
-        for item in self.preloads:
-            if item in self.shown:
-                shown.append(item)
-            elif isinstance(item, UnoptimizedTexture):
-                raw_3d.append(item)
-            else:
-                images_2d.append(item)
-        ordered = shown + images_2d + raw_3d
-        batch = ordered[:count]
-        self.preloads[:] = ordered[count:]
+        if self._preload_order_dirty:
+            self.preloads.sort(key=lambda i: i not in self.shown)
+            self._preload_order_dirty = False
+        batch = self.preloads[:count]
+        del self.preloads[:count]
         return batch
 
     def _preload_thread_pass_serial(self):
