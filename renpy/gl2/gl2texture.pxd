@@ -139,6 +139,9 @@ cdef class GLTexture(GL2Model):
     # Has this texture been loaded yet?
     cdef public bint loaded
 
+    # True once a visible render needs this texture now (skips non-expensive deferral).
+    cdef public bint urgent
+
     # The loader generation the texture number was created in.
     cdef public unsigned long long generation
 

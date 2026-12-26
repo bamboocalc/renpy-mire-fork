@@ -1667,3 +1667,113 @@ def test_dof_focus_delegates_to_source(mocker):
     assert rv.children[0][0] is scene_render
     assert rv.children[0][3] is False
     assert rv.pass_focuses == [source_render]
+
+
+def test_zoom_variant_shares_geometry_cache(model_cache, mocker):
+    """Loading the same non-scene model at a different zoom reuses mesh_info and scales blit/light matrices."""
+    from renpy.display.matrix import Matrix
+
+    mesh_info = assimp.MeshInfo.__new__(assimp.MeshInfo)
+    mesh_info.texture_uniforms, mesh_info.material_index, mesh_info.uniforms = {}, 0, {}
+    base = assimp.ModelData()
+    base.filename = "zoom_shared.glb"
+    base.mesh_info = [mesh_info]
+    base.embedded_textures = {}
+    base.blit_info = [assimp.BlitInfo(Matrix.offset(1, 2, 3), Matrix.offset(-1, -2, -3), mesh_info, -1)]
+    base.lights = ((object(), Matrix.offset(4, 5, 6)),)
+    base.memory_size = 4096
+
+    m1 = assimp.GLTFModel("zoom_shared.glb", shader="renpy.texture", zoom=1.0)
+    m2 = assimp.GLTFModel("zoom_shared.glb", shader="renpy.texture", zoom=2.0)
+    model_cache[m1.cache_key] = base
+    loader_mock = SimpleNamespace(load=mocker.Mock(side_effect=AssertionError("should not invoke Assimp")))
+    mocker.patch.object(assimp, "loader", loader_mock)
+
+    d2 = m2.load()
+    assert d2 is not base
+    assert d2.mesh_info is base.mesh_info
+    assert d2.memory_size == 4096
+    assert d2.blit_info[0].reverse.transform(0, 0, 0, components=3) == pytest.approx((2, 4, 6))
+    assert d2.blit_info[0].forward.transform(2, 4, 6, components=3) == pytest.approx((0, 0, 0))
+    assert d2.lights[0][1].transform(0, 0, 0, components=3) == pytest.approx((8, 10, 12))
+    loader_mock.load.assert_not_called()
+
+
+def test_progressive_async_import_does_not_block_render(model_cache, mocker):
+    """Progressive render does not block on an in-flight preload, and cold unpreloaded models load synchronously."""
+    entered, release = threading.Event(), threading.Event()
+    tex = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 100, "a.png"), premultiply=False, srgb=True)
+    mi = _progressive_mesh_info(tex)
+
+    def _make_data(filename):
+        data = assimp.ModelData()
+        data.filename = filename
+        data.mesh_info = [mi]
+        data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)]
+        return data
+
+    def fake_load(self):
+        entered.set()
+        assert release.wait(5)
+        data = _make_data(self.filename)
+        model_cache[self.cache_key] = data
+        return data
+
+    mocker.patch.object(assimp, "loader", None)
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(assimp.GLTFModel, "load", fake_load)
+    mocker.patch.object(renpy.display.im.cache, "preload_image")
+    mocker.patch.object(renpy.display.im.cache, "texture_ready", return_value=True)
+    mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+    redraw = mocker.patch.object(renpy.display.render, "redraw")
+
+    model = assimp.GLTFModel("async_room.glb", shader="renpy.gltf.unlit", progressive_textures=True)
+    mocker.patch.object(assimp, "predicted", {model})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+        assert entered.wait(3)
+        rv = model.render(100, 100, 0.0, 0.0)
+        assert rv.children == []
+        redraw.assert_called_once_with(model, 0)
+        release.set()
+    assert model.cache_key in model_cache
+    rv_ready = model.render(100, 100, 0.0, 0.0)
+    assert rv_ready.children
+
+    # Cold unpreloaded model loads synchronously on frame 1 so clay renders immediately.
+    cold = assimp.GLTFModel("cold_room.glb", shader="renpy.gltf.unlit", progressive_textures=True)
+    mocker.patch.object(assimp.GLTFModel, "load", lambda self: _make_data(self.filename))
+    rv_cold = cold.render(100, 100, 0.0, 0.0)
+    assert rv_cold.children
+
+
+def test_recovering_free_memory_skips_progressive_clay_flash(model_cache, mocker):
+    """A settled progressive model reloads synchronously without clay reveal after free_memory(recovering=True)."""
+    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(renpy.display.im.cache, "texture_ready", return_value=True)
+    get_textures = mocker.patch.object(renpy.display.im.cache, "get_textures")
+    mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
+    mocker.patch.object(renpy.display.render, "redraw")
+
+    tex = renpy.display.im.UnoptimizedTexture(renpy.display.im.Data(b"x" * 100, "r.png"), premultiply=False, srgb=True)
+    mi = _progressive_mesh_info(tex)
+    data = assimp.ModelData()
+    data.filename = "recover.glb"
+    data.mesh_info = [mi]
+    data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)]
+    model = assimp.GLTFModel("recover.glb", shader="renpy.gltf.unlit", progressive_textures=True)
+    model_cache[model.cache_key] = data
+
+    model.render(100, 100, 0.0, 0.0)
+    assert model in assimp._settled_progressive
+    assimp.free_memory(recovering=True)
+    assert model in assimp._recovery_sync
+
+    # Simulate display reset reloading the model and textures synchronously.
+    model_cache[model.cache_key] = data
+    rendered = model.render(100, 100, 0.0, 0.0)
+    get_textures.assert_called_once()
+    assert model not in assimp._recovery_sync
+    assert "renpy.gltf.reveal" not in rendered.children[0][0].shaders

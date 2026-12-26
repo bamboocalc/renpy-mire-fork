@@ -244,6 +244,11 @@ type_blacklist = (types.ModuleType,)
 
 name_blacklist = {
     "renpy.loadsave.autosave_not_running",
+    "renpy.loadsave._save_lock",
+    "renpy.loadsave._save_executor",
+    "renpy.loadsave._pending_saves",
+    "renpy.savetoken._loaded_signers",
+    "renpy.savetoken._loaded_verifiers",
     "renpy.python.store_dicts",
     "renpy.python.store_modules",
     "renpy.python.compile_cache",
@@ -269,6 +274,10 @@ name_blacklist = {
     "renpy.gl2.assimp._thread_loader",
     "renpy.gl2.assimp.loader_lock",
     "renpy.gl2.assimp.loading",
+    "renpy.gl2.assimp._async_loading",
+    "renpy.gl2.assimp._async_failed",
+    "renpy.gl2.assimp._settled_progressive",
+    "renpy.gl2.assimp._recovery_sync",
     "renpy.gl2.assimp.cache_generation",
     "renpy.gl2.assimp.cache_lock",
     "renpy.gl2.assimp._late_rendered",

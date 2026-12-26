@@ -571,6 +571,19 @@ def save_task(*, background=True):
     try:
         data = dumps(renpy.game.persistent, bad_reduction_name="persistent")
         yield
+        if background and not renpy.emscripten:
+            location = renpy.loadsave.location
+            if hasattr(location, "active_locations"):
+                def _write_background():
+                    compressed_bg = zlib.compress(data, 3)
+                    compressed_bg += renpy.savetoken.sign_data(data).encode("utf-8")
+                    return location._save_persistent(compressed_bg)
+
+                write = renpy.savelocation.submit_persistent_write(_write_background, background=True)
+                if isinstance(write, Future):
+                    write.add_done_callback(_background_save_completed)
+                    pending_save = False
+                    return
         compressed = zlib.compress(data, 3)
         yield
         compressed += renpy.savetoken.sign_data(data).encode("utf-8")

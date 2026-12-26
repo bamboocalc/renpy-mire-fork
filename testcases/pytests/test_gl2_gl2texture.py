@@ -353,3 +353,27 @@ def test_cleanup_expire_pool_and_ready_one_texture(loader):
     del tex
     assert rec_loader.ready_one_texture() is False
     assert calls == [(renpy.config.texture_free_chunk_size, False, False)]
+
+
+def test_ready_one_texture_uploads_urgent_texture_when_not_expensive(loader, mocker):
+    """Urgent visible textures upload even when tasks_expensive=False and chunk_size=0, ahead of non-urgent."""
+    from types import SimpleNamespace
+
+    mocker.patch.object(renpy.game, "interface", SimpleNamespace(tasks_expensive=False))
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 0)
+
+    non_urgent = Texture((512, 512), loader)
+    non_urgent.from_surface(renpy.display.pgrender.surface((512, 512), True), {"mipmap": False})
+    mocker.patch.object(non_urgent, "load")
+
+    urgent = Texture((512, 512), loader)
+    urgent.from_surface(renpy.display.pgrender.surface((512, 512), True), {"mipmap": False})
+    urgent.urgent = True
+    mocker.patch.object(urgent, "load", side_effect=lambda partial=False: setattr(urgent, "loaded", True))
+
+    assert loader.ready_one_texture() is True
+    urgent.load.assert_called_once()
+    non_urgent.load.assert_not_called()
+
+    assert loader.ready_one_texture() is False
+    non_urgent.load.assert_not_called()

@@ -878,7 +878,7 @@ cdef class GL2Draw:
 
                 # Delete the textures that can be freed while the old context is current, before new_context
                 # makes the loader forget them. If no context is current, they stay queued.
-                renpy.display.interface.kill_textures()
+                renpy.display.interface.kill_textures(recovering=True)
 
         if full_reset:
             # On the first call, init has just set up the context, so there's nothing to replace.
@@ -1328,6 +1328,10 @@ cdef class GL2Draw:
         # Generate the framebuffer.
         glGenFramebuffers(1, &self.fbo)
         glGenFramebuffers(1, &self.fbo_1px)
+        self.screenshot_fbo = 0
+        self.screenshot_rbo = 0
+        self.screenshot_fbo_width = 0
+        self.screenshot_fbo_height = 0
 
         glGenRenderbuffers(1, &self.color_renderbuffer)
         glGenRenderbuffers(1, &self.color_renderbuffer_1px)
@@ -1479,6 +1483,15 @@ cdef class GL2Draw:
         # Full-size fbo.
         glDeleteFramebuffers(1, &self.fbo)
         glDeleteRenderbuffers(1, &self.color_renderbuffer)
+
+        if self.screenshot_fbo:
+            glDeleteFramebuffers(1, &self.screenshot_fbo)
+            self.screenshot_fbo = 0
+        if self.screenshot_rbo:
+            glDeleteRenderbuffers(1, &self.screenshot_rbo)
+            self.screenshot_rbo = 0
+        self.screenshot_fbo_width = 0
+        self.screenshot_fbo_height = 0
 
         if renpy.config.depth_size:
             glDeleteRenderbuffers(1, &self.depth_renderbuffer)
@@ -2111,30 +2124,76 @@ cdef class GL2Draw:
         x, y = self.untranslate_point(x, y)
         pygame.mouse.set_pos([x, y])
 
-    def screenshot(self, render_tree):
+    def screenshot(self, render_tree, scale=None):
         cdef unsigned char *pixels
         cdef SDL_Surface *surf
 
         cdef unsigned char *raw_pixels
         cdef unsigned char *rpp
         cdef int x, y, pitch
+        cdef int sw, sh, tw, th
+        cdef bint downscaled = False
 
         if render_tree is not None:
-            sw = render_tree.width * self.draw_per_virt
-            sh = render_tree.height * self.draw_per_virt
+            sw = int(render_tree.width * self.draw_per_virt + 0.5)
+            sh = int(render_tree.height * self.draw_per_virt + 0.5)
         else:
             sw, sh = self.drawable_size
 
-        full = renpy.display.pgrender.surface_unscaled((sw, sh), True)
-        surf = (<Surface> full).sdl_surface
-
-        # Create an array that can hold densely-packed pixels.
-        raw_pixels = <unsigned char *> malloc(surf.w * surf.h * 4)
+        if scale is not None and render_tree is not None:
+            tw, th = int(scale[0]), int(scale[1])
+        else:
+            tw, th = sw, sh
 
         # Draw the last screen to the back buffer.
         if render_tree is not None:
             self.draw_screen(render_tree, flip=False, screenshot=True)
-            glFinish()
+
+            if (0 < tw <= sw and 0 < th <= sh and (tw < sw or th < sh)
+                    and tw <= self.texture_loader.max_texture_width
+                    and th <= self.texture_loader.max_texture_height
+                    and not renpy.uguu.gl.check_missing_functions(("glBlitFramebuffer",))):
+                if not self.screenshot_fbo:
+                    glGenFramebuffers(1, &self.screenshot_fbo)
+                    glGenRenderbuffers(1, &self.screenshot_rbo)
+                    self.screenshot_fbo_width = 0
+                    self.screenshot_fbo_height = 0
+                if self.screenshot_fbo_width != tw or self.screenshot_fbo_height != th:
+                    glBindRenderbuffer(GL_RENDERBUFFER, self.screenshot_rbo)
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, tw, th)
+                    glBindRenderbuffer(GL_RENDERBUFFER, 0)
+                    self.change_fbo(self.screenshot_fbo)
+                    glFramebufferRenderbuffer(
+                        GL_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_RENDERBUFFER,
+                        self.screenshot_rbo)
+                    self.screenshot_fbo_width = tw
+                    self.screenshot_fbo_height = th
+                else:
+                    self.change_fbo(self.screenshot_fbo)
+
+                if glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE:
+                    glDisable(GL_SCISSOR_TEST)
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, self.fbo)
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.screenshot_fbo)
+                    glBlitFramebuffer(0, 0, sw, sh, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_LINEAR)
+                    glBindFramebuffer(GL_FRAMEBUFFER, self.screenshot_fbo)
+                    self.current_fbo = self.screenshot_fbo
+                    downscaled = True
+                else:
+                    self.screenshot_fbo_width = 0
+                    self.screenshot_fbo_height = 0
+                    self.change_fbo(self.fbo)
+
+        if not downscaled:
+            tw, th = sw, sh
+
+        full = renpy.display.pgrender.surface_unscaled((tw, th), True)
+        surf = (<Surface> full).sdl_surface
+
+        # Create an array that can hold densely-packed pixels.
+        raw_pixels = <unsigned char *> malloc(surf.w * surf.h * 4)
 
         # Read the pixels.
         glReadPixels(
@@ -2145,6 +2204,9 @@ cdef class GL2Draw:
             GL_RGBA,
             GL_UNSIGNED_BYTE,
             raw_pixels)
+
+        if render_tree is not None:
+            self.change_fbo(self.default_fbo)
 
         # Copy the pixels from raw_pixels to the surface.
         pixels = <unsigned char *> surf.pixels

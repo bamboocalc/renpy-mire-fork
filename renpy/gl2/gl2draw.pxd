@@ -88,6 +88,12 @@ cdef class GL2Draw:
     # The framebuffer object used for offscreen rendering.
     cdef public GLuint fbo
 
+    # Lazily allocated target for GPU-downscaled screenshots before glReadPixels.
+    cdef GLuint screenshot_fbo
+    cdef GLuint screenshot_rbo
+    cdef int screenshot_fbo_width
+    cdef int screenshot_fbo_height
+
     # The framebuffer textures are attached to, so they can be drawn into directly
     # instead of copied from fbo. Zero when the driver requires the copy path.
     cdef GLuint texture_fbo

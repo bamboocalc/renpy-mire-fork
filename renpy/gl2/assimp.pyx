@@ -489,10 +489,15 @@ def _reveal_plane(mesh, world):
     return (ax * inv, ay * inv, az * inv, -lo * inv)
 
 
-def free_memory():
+def free_memory(recovering=False):
     global cache_generation
     with cache_lock:
         cache_generation += 1
+        if recovering:
+            _recovery_sync.update(_settled_progressive)
+        else:
+            _recovery_sync.clear()
+            _async_failed.clear()
         cache.clear()
         in_flight = list(loading.values())
     for ev in in_flight:
@@ -781,6 +786,28 @@ new_predicted: set[GLTFModel] = set()
 
 _late_rendered = weakref.WeakSet()
 _post_predict_set = None
+_async_loading = set()
+_async_failed = weakref.WeakSet()
+_settled_progressive = weakref.WeakSet()
+_recovery_sync = weakref.WeakSet()
+
+
+def _async_load_models(models, key):
+    """Import one uncached model key off the main thread and queue every waiter's textures."""
+    try:
+        data = models[0].load()
+        for model in models:
+            for d in model._prepared(data)[3]:
+                renpy.display.im.cache.preload_image(d)
+    except Exception:
+        with cache_lock:
+            _async_failed.update(models)
+        renpy.display.log.write("Async GLTFModel load failed for %r:", models[0].filename)
+        renpy.display.log.exception()
+    finally:
+        with cache_lock:
+            _async_loading.discard(key)
+        renpy.display.im.wake_texture_upload()
 
 
 cdef void _record_rendered(model):
@@ -2158,6 +2185,36 @@ class GLTFModel(Displayable):
                 if model_data is not None:
                     cache.move_to_end(key)
                     return model_data
+                if not self.scene and self.zoom:
+                    for other_key, base in cache.items():
+                        if (
+                            len(other_key) == 5
+                            and other_key[0] == key[0]
+                            and other_key[1] == key[1]
+                            and other_key[3] == key[3]
+                            and other_key[4] == key[4]
+                            and other_key[2]
+                            and isinstance(base, ModelData)
+                            and getattr(base, "filename", None) is not None
+                        ):
+                            ratio = self.zoom / other_key[2]
+                            scale_m = Matrix.scale(ratio, ratio, ratio)
+                            inv_scale_m = Matrix.scale(1.0 / ratio, 1.0 / ratio, 1.0 / ratio)
+                            cloned = ModelData()
+                            cloned.filename = base.filename
+                            cloned.mesh_info = base.mesh_info
+                            cloned.embedded_textures = base.embedded_textures
+                            cloned.blit_info = [
+                                BlitInfo(scale_m * bi.reverse, bi.forward * inv_scale_m, bi.mesh_info, bi.node_index)
+                                for bi in base.blit_info
+                            ]
+                            cloned.lights = (
+                                tuple((light, scale_m * lm) for light, lm in base.lights)
+                                if base.lights else ()
+                            )
+                            cloned.memory_size = base._memory_size
+                            cache[key] = cloned
+                            return cloned
                 ev = loading.get(key)
                 if ev is None:
                     ev = threading.Event()
@@ -2297,14 +2354,41 @@ class GLTFModel(Displayable):
 
     def render(self, width, height, st, at):
         _record_rendered(self)
-        model_data = self.load()
+        progressive = self.progressive_textures
+        recovering_sync = False
+        if progressive and self in _recovery_sync:
+            _recovery_sync.discard(self)
+            progressive = False
+            recovering_sync = True
+
+        model_data = None
+        if progressive and not renpy.emscripten and loader is None:
+            key = self.cache_key
+            wait_async = False
+            with cache_lock:
+                model_data = cache.get(key)
+                if model_data is not None:
+                    cache.move_to_end(key)
+                elif key in loading or key in _async_loading:
+                    wait_async = True
+            if wait_async:
+                # Wait for the next frame while the in-flight background preload finishes.
+                renpy.display.render.redraw(self, 0)
+                rv = Render(0, 0)
+                rv.add_property("depth", True)
+                return rv
+            if model_data is None:
+                # Cold unpreloaded models load synchronously so frame 1 shows clay and initializes reveal state.
+                model_data = self.load()
+        else:
+            model_data = self.load()
+
         materials, mesh_textures, root_textures, textures = self._prepared(model_data)
         matrices, visible, weights = self._pose(model_data, st, include_weights=True)
         deformed = model_data.deformed.setdefault(self, {}) if self.scene else {}
         skins = {}
 
         im_cache = renpy.display.im.cache
-        progressive = self.progressive_textures
         use_reveal_shader = progressive and ("renpy.gltf.pbr" in self.shaders or "renpy.gltf.unlit" in self.shaders)
         pending_any = False
         revealing_any = False
@@ -2475,6 +2559,12 @@ class GLTFModel(Displayable):
 
         if pending_any or revealing_any:
             renpy.display.render.redraw(self, 0)
+
+        if self.progressive_textures:
+            if recovering_sync or (not pending_any and not revealing_any):
+                _settled_progressive.add(self)
+            else:
+                _settled_progressive.discard(self)
 
         rv.add_property("depth", True)
         rv.add_property("texture_wrap", (renpy.uguu.GL_REPEAT, renpy.uguu.GL_REPEAT))
@@ -3619,16 +3709,35 @@ def preload():
             retained -= cache[i].memory_size
             del cache[i]
 
-    # Only submit distinct, uncached imports. Texture override preparation stays on the preload thread.
-    if len(active) > 1 and loader is None:
+    pool = renpy.display.im.cache.get_decode_pool() if loader is None else None
+    if pool is not None:
+        hits = []
+        misses = {}
         with cache_lock:
-            missing = {i.cache_key: i for i in active if type(i) is GLTFModel
-                and i.cache_key not in cache and i.cache_key not in loading}
-        if len(missing) > 1:
-            pool = renpy.display.im.cache.get_decode_pool()
-            if pool is not None:
-                for _ in pool.map(GLTFModel.load, missing.values()):
-                    pass
+            for i in active:
+                if not isinstance(i, GLTFModel):
+                    continue
+                key = i.cache_key
+                data = cache.get(key)
+                if data is not None:
+                    hits.append((i, data))
+                elif key not in _async_loading and key not in loading:
+                    misses.setdefault(key, []).append(i)
+            for key in misses:
+                _async_loading.add(key)
+
+        for i, data in hits:
+            # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
+            for d in i._prepared(data)[3]:
+                renpy.display.im.cache.preload_image(d)
+
+        for key, models in misses.items():
+            try:
+                pool.submit(_async_load_models, models, key)
+            except RuntimeError:
+                with cache_lock:
+                    _async_loading.discard(key)
+        return
 
     for i in active:
         # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.

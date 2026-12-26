@@ -154,11 +154,39 @@ def safe_rename(from_filename, to_filename, keep_from=False):
 
 
 def _compress_screenshot(screenshot):
-    # Only immutable PNG bytes cross threads. The main thread still signs and commits the save.
+    # Only immutable PNG bytes cross threads.
     with io.BytesIO() as buffer:
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
             zf.writestr("screenshot.png", screenshot)
         return buffer.getvalue()
+
+
+_save_lock = threading.Lock()
+_save_executor = None
+_pending_saves = []
+
+
+def _get_save_executor():
+    global _save_executor
+    with _save_lock:
+        if _save_executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="renpy-save-write")
+        return _save_executor
+
+
+def wait_pending_saves():
+    """Block until any queued background save writes finish."""
+    while True:
+        with _save_lock:
+            if not _pending_saves:
+                return
+            pending = list(_pending_saves)
+        for fut in pending:
+            fut.result()
+        with _save_lock:
+            _pending_saves[:] = [f for f in _pending_saves if not f.done()]
 
 
 class SaveRecord(object):
@@ -344,6 +372,69 @@ def _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, ori
 
     log_bytes = logf.getvalue()
     iface = renpy.game.interface
+    json = {
+        "_save_name": extra_info,
+        "_renpy_version": list(renpy.version_tuple),
+        "_version": renpy.config.version,
+        "_game_runtime": renpy.exports.get_game_runtime(),
+        "_ctime": time.time(),
+    }
+
+    for i in renpy.config.save_json_callbacks:
+        i(json)
+
+    if extra_json is not None:
+        json.update(extra_json)
+
+    json = json_dumps(json)
+
+    can_background = (
+        not mutate_flag
+        and not renpy.emscripten
+        and not renpy.mobile
+        and not slotname.startswith("_reload")
+        and not renpy.config.save_callbacks
+        and hasattr(location, "active_locations")
+    )
+
+    if can_background:
+        if not location.active_locations():
+            raise Exception("Not saved - no valid save locations.")
+
+        screenshot_bytes = None
+        if include_screenshot and pending_ss is None:
+            cached = getattr(iface, "_screenshot", None)
+            if cached:
+                screenshot_bytes = cached
+            else:
+                screenshot_bytes = iface.get_screenshot()
+
+        def _commit_background():
+            ss = screenshot_bytes
+            ss_zip = None
+            if include_screenshot:
+                if pending_ss is not None:
+                    _surf, ss, ss_zip = pending_ss.result()
+                elif preview is not None and ss is original:
+                    ss_zip = preview.result()
+            sr = SaveRecord(ss, extra_info, json, log_bytes)
+            if ss_zip is not None:
+                sr.screenshot_zip = ss_zip
+            location.save(slotname, sr)
+            get_cache(slotname).clear()
+            newest_slot_cache.clear()
+
+        try:
+            executor = _get_save_executor()
+            with _save_lock:
+                _pending_saves[:] = [f for f in _pending_saves if not f.done()]
+                fut = executor.submit(_commit_background)
+                _pending_saves.append(fut)
+            clear_slot(slotname)
+            return
+        except RuntimeError:
+            pass  # Executor shutting down; fall through to synchronous save.
+
     signature_future = None
     if not mutate_flag and not renpy.emscripten and renpy.savetoken.signing_keys:
         get_pool = getattr(iface, "_get_bg_pool", None)
@@ -365,22 +456,6 @@ def _save(slotname, extra_info, mutate_flag, include_screenshot, extra_json, ori
             screenshot_zip = preview.result()
     else:
         screenshot = None
-
-    json = {
-        "_save_name": extra_info,
-        "_renpy_version": list(renpy.version_tuple),
-        "_version": renpy.config.version,
-        "_game_runtime": renpy.exports.get_game_runtime(),
-        "_ctime": time.time(),
-    }
-
-    for i in renpy.config.save_json_callbacks:
-        i(json)
-
-    if extra_json is not None:
-        json.update(extra_json)
-
-    json = json_dumps(json)
 
     sr = SaveRecord(screenshot, extra_info, json, log_bytes)
     sr.signature_future = signature_future
@@ -434,6 +509,7 @@ def autosave_thread_function(take_screenshot):
                 renpy.exports.take_screenshot(background=True)
 
             save("_auto", mutate_flag=True, extra_info=extra_info)
+            wait_pending_saves()
             cycle_saves(prefix, renpy.config.autosave_slots)
             rename_save("_auto", prefix + "1")
 
@@ -559,6 +635,7 @@ def force_autosave(take_screenshot=False, block=False):
 
 
 def scan_saved_game(slotname):
+    wait_pending_saves()
     c = get_cache(slotname)
 
     mtime = c.get_mtime()
@@ -625,6 +702,7 @@ def list_saved_games(regexp=r".", fast=False):
     """
 
     # A list of save slots.
+    wait_pending_saves()
     slots = location.list()
 
     if regexp is not None:
@@ -667,6 +745,7 @@ def list_slots(regexp=None):
     """
 
     # A list of save slots.
+    wait_pending_saves()
     slots = location.list()
 
     if regexp is not None:
@@ -697,6 +776,7 @@ def newest_slot(regexp=None):
     For a list of useful regular expressions, see :func:`list_saved_games`
     """
 
+    wait_pending_saves()
     rv = newest_slot_cache.get(regexp, unknown)
     if rv is unknown:
         max_mtime = 0
@@ -727,6 +807,7 @@ def slot_mtime(slotname):
     Returns the modification time for `slot`, or None if the slot is empty.
     """
 
+    wait_pending_saves()
     accessed_slots.add(slotname)
 
     return get_cache(slotname).get_mtime()
@@ -751,6 +832,7 @@ def slot_json(slotname):
             renpy.notify("Save Name: [name], Game Runtime: [runtime_formatted]")
     """
 
+    wait_pending_saves()
     accessed_slots.add(slotname)
 
     return get_cache(slotname).get_json()
@@ -764,6 +846,7 @@ def slot_screenshot(slotname):
     or None if the slot is empty.
     """
 
+    wait_pending_saves()
     accessed_slots.add(slotname)
 
     return get_cache(slotname).get_screenshot()
@@ -776,6 +859,7 @@ def can_load(filename, test=False):
     Returns true if `filename` (e.g. '3-2' for page 3, slot 2) exists as a save slot, and False otherwise.
     """
 
+    wait_pending_saves()
     accessed_slots.add(filename)
 
     c = get_cache(filename)
@@ -794,6 +878,7 @@ def load(filename):
     successfully, this function never returns.
     """
 
+    wait_pending_saves()
     log_data, signature = location.load(filename)
 
     if not renpy.savetoken.check_load(log_data, signature):
@@ -821,6 +906,7 @@ def get_save_data(filename):
     actually changing the game state. It returns a dictionary containing variable names relative to
     the default store, mapped to the value of those variables at the time of the save.
     """
+    wait_pending_saves()
     log_data, signature = location.load(filename)
 
     if not renpy.savetoken.check_load(log_data, signature):
@@ -838,6 +924,7 @@ def unlink_save(filename):
     Deletes the save slot with the given name (e.g. '3-2' for page 3, slot 2).
     """
 
+    wait_pending_saves()
     location.unlink(filename)
     clear_slot(filename)
 
@@ -850,6 +937,7 @@ def rename_save(old, new):
     exist.)
     """
 
+    wait_pending_saves()
     location.rename(old, new)
 
     clear_slot(old)
@@ -864,6 +952,7 @@ def copy_save(old, new):
     exist.)
     """
 
+    wait_pending_saves()
     location.copy(old, new)
     clear_slot(new)
 

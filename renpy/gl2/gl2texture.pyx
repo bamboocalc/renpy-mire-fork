@@ -873,7 +873,8 @@ cdef class TextureLoader:
             self.upload_unavailable = True
 
         if (not getattr(renpy.game.interface, "tasks_expensive", True) and not chunk_size
-                and not tex.uploading and tex.compressed is None and pixels >= 256 * 1024):
+                and not tex.uploading and tex.compressed is None and pixels >= 256 * 1024
+                and not tex.urgent):
             self.texture_load_queue.add(tex)
             return False
 
@@ -970,6 +971,7 @@ cdef class GLTexture(GL2Model):
 
         # True if the texture has been loaded into OpenGL, False otherwise.
         self.loaded = False
+        self.urgent = False
 
         # Used for loading surfaces.
         self.surface = None
@@ -1047,7 +1049,7 @@ cdef class GLTexture(GL2Model):
         else:
             cost = <Py_ssize_t> self.width * <Py_ssize_t> self.height * (6 if mipmap else 4)
 
-        return (0 if self.uploading else 1, cost)
+        return (0 if self.uploading else 1, 0 if self.urgent else 1, cost)
 
     def get_number(GLTexture self):
         return self.number if renpy.emscripten else None

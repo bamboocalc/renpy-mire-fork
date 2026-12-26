@@ -1003,3 +1003,20 @@ def test_get_textures_without_decode_pool_loads_all_missing(mocker, cache):
     assert first in cache.cache and cache.cache[first].texture is not None
     assert second in cache.cache and cache.cache[second].texture is not None
     assert ready.call_count == 2
+
+
+def test_pop_preloads_prioritizes_shown_then_2d_then_3d(cache):
+    """Shown images pop first, 2D images precede 3D UnoptimizedTexture entries, and FIFO holds per tier."""
+    raw1 = im.unoptimized_texture(im.Null((10, 0, 0, 255)))
+    img1 = im.Null((20, 0, 0, 255))
+    shown1 = im.unoptimized_texture(im.Null((30, 0, 0, 255)))
+    raw2 = im.unoptimized_texture(im.Null((40, 0, 0, 255)))
+    img2 = im.Null((50, 0, 0, 255))
+    cache.shown.add(shown1)
+    cache.preloads[:] = [raw1, img1, shown1, raw2, img2]
+
+    first_batch = cache._pop_preloads(3)
+    assert first_batch == [shown1, img1, img2]
+    assert cache.preloads == [raw1, raw2]
+    assert cache._pop_preloads(5) == [raw1, raw2]
+    assert cache.preloads == []

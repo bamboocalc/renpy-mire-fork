@@ -473,12 +473,12 @@ def test_async_screenshot_and_signature_future_save(mocker, tmp_path):
     iface = Interface()
     iface.started = True
     iface.surftree = object()
-    raw_surf = object()
+    raw_surf = SimpleNamespace(get_size=lambda: (1280, 720))
     scaled_surf = object()
     png_bytes = b"PNGDATA" * 40000
 
     mutated = []
-    mocker.patch.object(renpy.display, "draw", SimpleNamespace(screenshot=lambda tree: raw_surf))
+    mocker.patch.object(renpy.display, "draw", SimpleNamespace(screenshot=lambda tree, scale=None: raw_surf))
     mocker.patch.object(renpy.display.scale, "smoothscale", return_value=scaled_surf)
     mocker.patch.object(renpy.display.module, "save_png", side_effect=lambda surf, sio, comp: sio.write(png_bytes))
     mocker.patch.object(renpy.display.render, "mutated_surface", side_effect=mutated.append)
@@ -547,3 +547,68 @@ def test_save_uses_background_persistent_on_desktop_and_skips_rescan(mocker, tmp
     update.assert_called_once_with(background=not is_mobile)
     scan.assert_not_called()
     clear_slot.assert_called_once_with("slot")
+
+
+def test_background_save_commits_zip_and_waits_on_readers(mocker, tmp_path):
+    """Desktop saves defer zip/write/signing off the main thread and reader APIs wait for completion."""
+    import threading
+    from types import SimpleNamespace
+
+    entered = threading.Event()
+    release = threading.Event()
+    filename = tmp_path / "slot.save"
+
+    def slow_save(slotname, record):
+        entered.set()
+        assert release.wait(5)
+        record.write_file(str(filename))
+
+    location = SimpleNamespace(
+        active_locations=lambda: [True],
+        save=slow_save,
+        list=lambda: ["slot"] if filename.exists() else [],
+        mtime=lambda slot: filename.stat().st_mtime if filename.exists() else None,
+        json=lambda slot: {},
+        screenshot=lambda slot: None,
+        load=lambda slot: (b"checkpoint", ""),
+        unlink=lambda slot: None,
+        rename=lambda o, n: None,
+        copy=lambda o, n: None,
+    )
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(renpy, "mobile", False)
+    mocker.patch.object(renpy.config, "save", True)
+    mocker.patch.object(renpy.config, "save_callbacks", [], create=True)
+    mocker.patch.object(renpy.config, "save_json_callbacks", [])
+    mocker.patch.object(renpy.exports, "get_game_runtime", return_value=0)
+    mocker.patch.object(renpy.game, "interface", SimpleNamespace(_screenshot=b"png", screenshot=b"png"))
+    mocker.patch.object(renpy.game, "log", SimpleNamespace(freeze=lambda wait: {}))
+    mocker.patch.object(renpy.persistent, "update")
+    mocker.patch.object(renpy.loadsave, "dump", side_effect=lambda data, f: f.write(b"checkpoint"))
+    mocker.patch.object(renpy.loadsave, "clear_slot")
+    mocker.patch.object(renpy.savetoken, "sign_data", return_value="sig")
+    mocker.patch.object(renpy.loadsave, "location", location)
+
+    renpy.loadsave.save("slot", extra_info="bg", include_screenshot=True)
+    # Main thread returned before disk write finished.
+    assert entered.wait(3)
+    assert not filename.exists()
+
+    release.set()
+    assert renpy.loadsave.list_slots() == ["slot"]
+    with zipfile.ZipFile(filename) as archive:
+        assert archive.read("log") == b"checkpoint"
+        assert archive.read("screenshot.png") == b"png"
+        assert archive.read("signatures") == b"sig"
+        assert archive.read("extra_info") == b"bg"
+
+
+def test_encode_screenshot_skips_smoothscale_at_target_size(mocker):
+    """GPU-downscaled screenshots already at target size skip CPU smoothscale."""
+    raw = SimpleNamespace(get_size=lambda: (320, 180))
+    scale_spy = mocker.patch.object(renpy.display.scale, "smoothscale")
+    mocker.patch.object(renpy.display.module, "save_png", side_effect=lambda surf, sio, comp: sio.write(b"PNG"))
+    surf, png, _zipped = renpy.display.core._encode_screenshot(raw, (320, 180), False)
+    scale_spy.assert_not_called()
+    assert surf is raw
+    assert png == b"PNG"

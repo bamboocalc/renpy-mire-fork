@@ -36,8 +36,9 @@ token_dir = None  # type: str|None
 # A list of the keys used to sign saves, stored as DER-encoded strings.
 signing_keys = []  # type: list[bytes]
 
-# Reuse the keys validated by load_tokens instead of deriving their public points again on each save.
-_loaded_signers = {}  # type: dict[bytes, ecdsa.SigningKey]
+# Reuse validated keys instead of deriving public points or parsing DER on each save/load.
+_loaded_signers = {}  # type: dict[bytes, tuple[ecdsa.SigningKey, bytes]]
+_loaded_verifiers = {}  # type: dict[bytes, ecdsa.VerifyingKey]
 
 # A list of the keys used to verify saves, stored as DER-encoded strings.
 verifying_keys = []  # type: list[bytes]
@@ -90,13 +91,17 @@ def sign_data(data):
     rv = ""
 
     for i in signing_keys:
-        sk = _loaded_signers.get(i)
-        if sk is None:
+        cached = _loaded_signers.get(i)
+        if cached is None:
             sk = ecdsa.SigningKey.from_der(i)
+            vk_der = sk.verifying_key.to_der() if (sk is not None and sk.verifying_key is not None) else None
+            cached = (sk, vk_der)
+            _loaded_signers[i] = cached
+        sk, vk_der = cached
 
-        if sk is not None and sk.verifying_key is not None:
+        if sk is not None and vk_der is not None:
             sig = sk.sign(data)
-            rv += encode_line("signature", sk.verifying_key.to_der(), sig)
+            rv += encode_line("signature", vk_der, sig)
 
     return rv
 
@@ -117,7 +122,10 @@ def verify_data(data, signatures, check_verifying=True):
                 continue
 
             try:
-                vk = ecdsa.VerifyingKey.from_der(key)
+                vk = _loaded_verifiers.get(key)
+                if vk is None:
+                    vk = ecdsa.VerifyingKey.from_der(key)
+                    _loaded_verifiers[key] = vk
                 if vk.verify(sig, data):
                     return True
             except Exception:
@@ -289,6 +297,7 @@ def load_tokens(keys_fn):
 
     signing_keys = []
     _loaded_signers.clear()
+    _loaded_verifiers.clear()
     verifying_keys = []
 
     # Load the signing and verifying keys.
@@ -300,9 +309,10 @@ def load_tokens(keys_fn):
                 sk = ecdsa.SigningKey.from_der(key)
                 if sk is not None and sk.verifying_key is not None:
                     der = sk.to_der()
+                    vk_der = sk.verifying_key.to_der()
                     signing_keys.append(der)
-                    _loaded_signers[der] = sk
-                    verifying_keys.append(sk.verifying_key.to_der())
+                    _loaded_signers[der] = (sk, vk_der)
+                    verifying_keys.append(vk_der)
             elif kind == "verifying-key":
                 verifying_keys.append(key)  # type: ignore
 
@@ -395,9 +405,15 @@ def get_save_token_keys():
     rv = []
 
     for i in signing_keys:
-        sk = ecdsa.SigningKey.from_der(i)
+        cached = _loaded_signers.get(i)
+        if cached is None:
+            sk = ecdsa.SigningKey.from_der(i)
+            vk_der = sk.verifying_key.to_der() if (sk is not None and sk.verifying_key is not None) else None
+            cached = (sk, vk_der)
+            _loaded_signers[i] = cached
+        _sk, vk_der = cached
 
-        if sk.verifying_key is not None:
-            rv.append(base64.b64encode(sk.verifying_key.to_der()).decode("utf-8"))
+        if vk_der is not None:
+            rv.append(base64.b64encode(vk_der).decode("utf-8"))
 
     return rv

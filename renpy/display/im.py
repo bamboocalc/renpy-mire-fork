@@ -498,6 +498,28 @@ class Cache:
         if queued:
             wake_texture_upload()
 
+    @classmethod
+    def _mark_urgent(cls, texture):
+        """Marks any unloaded GLTexture inside `texture` as urgently needed by a visible render."""
+
+        if isinstance(texture, renpy.gl2.gl2texture.GLTexture):
+            if not texture.loaded:
+                texture.urgent = True
+            return
+        if isinstance(texture, renpy.gl2.gl2model.GL2Model):
+            for i in range(4):
+                child = texture.get_texture(i)
+                if child is not None:
+                    cls._mark_urgent(child)
+            if texture.uniforms:
+                for value in texture.uniforms.values():
+                    if isinstance(value, renpy.gl2.gl2texture.GLTexture):
+                        cls._mark_urgent(value)
+            return
+        if isinstance(texture, renpy.display.render.Render):
+            for child, _x, _y, _focus, _main in texture.children:
+                cls._mark_urgent(child)
+
     def texture_ready(self, image: Any) -> bool:
         """
         Returns True when `image` can be bound without blocking on a decode or GPU upload.
@@ -518,7 +540,10 @@ class Cache:
 
             ce = self.cache.get(image)
             if ce is not None and ce.texture is not None:
-                return self._texture_loaded(ce.texture)
+                if self._texture_loaded(ce.texture):
+                    return True
+                self._mark_urgent(ce.texture)
+                return False
 
             if image in self.preload_blacklist:
                 return True
@@ -648,6 +673,8 @@ class Cache:
                     self._ready_texture(ce.texture)
 
                 if predict:
+                    if image in self.shown:
+                        self._mark_urgent(ce.texture)
                     wake_texture_upload()
 
             if not predict:
@@ -775,7 +802,7 @@ class Cache:
 
             self.preload_dropped.update(dropped)
             self.preloads[:] = [i for i in self.preloads if i not in self.preload_dropped]
-            self.preloads.sort(key=lambda i: i not in self.shown)
+            self.preloads.sort(key=lambda i: (i not in self.shown, isinstance(i, UnoptimizedTexture)))
 
     def make_preload_room(self):
         """
@@ -938,6 +965,25 @@ class Cache:
                 self.preload_completed = generation
             wake_texture_upload()
 
+    def _pop_preloads(self, count: int) -> list["ImageBase"]:
+        """Pop up to `count` preloads: shown first, then 2D images, then 3D raw textures (FIFO within each tier)."""
+        if count <= 0 or not self.preloads:
+            return []
+        shown = []
+        images_2d = []
+        raw_3d = []
+        for item in self.preloads:
+            if item in self.shown:
+                shown.append(item)
+            elif isinstance(item, UnoptimizedTexture):
+                raw_3d.append(item)
+            else:
+                images_2d.append(item)
+        ordered = shown + images_2d + raw_3d
+        batch = ordered[:count]
+        self.preloads[:] = ordered[count:]
+        return batch
+
     def _preload_thread_pass_serial(self):
         """
         Serial preloading - processes images one at a time. If `deadline` is
@@ -948,9 +994,10 @@ class Cache:
         self.make_preload_room()
 
         with self.lock:
-            if not self.preloads:
+            batch = self._pop_preloads(1)
+            if not batch:
                 return
-            image = self.preloads.pop(0)
+            image = batch[0]
 
         try:
             if image not in self.preload_blacklist:
@@ -978,9 +1025,7 @@ class Cache:
                 self.make_preload_room()
 
                 with self.lock:
-                    count = min(len(self.preloads), slots)
-                    batch = self.preloads[:count]
-                    del self.preloads[:count]
+                    batch = self._pop_preloads(slots)
 
             if batch:
                 for image in batch:

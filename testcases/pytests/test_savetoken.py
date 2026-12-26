@@ -183,3 +183,37 @@ def test_finish_upgrade_without_token_dir_keeps_exemption(mocker):
 
     assert renpy.savetoken.should_upgrade
     assert renpy.savetoken.check_persistent(DATA, "")
+
+
+def test_signing_and_verifying_keys_are_cached_and_cleared(tmp_path, mocker):
+    """Repeated sign_data/verify_data/get_save_token_keys calls reuse cached key objects until load_tokens reloads."""
+    sk = ecsign.SigningKey.generate()
+    tokens = tmp_path / "tokens"
+    tokens.write_text(savetoken.encode_line("signing-key", sk.to_der()))
+    savetoken.load_tokens(tokens)
+
+    from_der_sk = mocker.spy(ecsign.SigningKey, "from_der")
+    from_der_vk = mocker.spy(ecsign.VerifyingKey, "from_der")
+
+    sig1 = savetoken.sign_data(DATA)
+    sig2 = savetoken.sign_data(DATA)
+    keys = savetoken.get_save_token_keys()
+    assert from_der_sk.call_count == 0
+    assert len(keys) == 1
+
+    assert savetoken.verify_data(DATA, sig1)
+    assert savetoken.verify_data(DATA, sig2)
+    assert from_der_vk.call_count == 1
+
+    # Direct insertion into signing_keys lazily populates the cache once.
+    second = ecsign.SigningKey.generate()
+    savetoken.signing_keys.append(second.to_der())
+    savetoken.sign_data(DATA)
+    savetoken.sign_data(DATA)
+    assert from_der_sk.call_count == 1
+
+    # Reloading clears both caches.
+    tokens.write_text(savetoken.encode_line("signing-key", second.to_der()))
+    savetoken.load_tokens(tokens)
+    assert len(savetoken._loaded_verifiers) == 0
+    assert list(savetoken._loaded_signers) == [second.to_der()]

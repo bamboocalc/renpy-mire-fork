@@ -616,7 +616,7 @@ class Renderer:
         x, y = self.untranslate_point(x, y)
         pygame.mouse.set_pos([x, y])
 
-    def screenshot(self, surftree):
+    def screenshot(self, surftree, scale=None):
         """
         This returns a pygame.Surface that is the result of rendering
         `surftree`, a tree of Renders.
@@ -651,7 +651,10 @@ def _redraw_deadline(redraw_time, earliest_redraw_time, frame_requested):
 
 def _encode_screenshot(raw_surf, scale, precompress):
     """Scale, PNG-encode, and optionally pre-zip a freshly captured screenshot off the main thread."""
-    surf = renpy.display.scale.smoothscale(raw_surf, scale)
+    if raw_surf.get_size() != (int(scale[0]), int(scale[1])):
+        surf = renpy.display.scale.smoothscale(raw_surf, scale)
+    else:
+        surf = raw_surf
     with io.BytesIO() as sio:
         renpy.display.module.save_png(surf, sio, 0)
         png = sio.getvalue()
@@ -896,6 +899,7 @@ class Interface:
 
         # The background screenshot surface.
         self.bgscreenshot_surface = None
+        self.bgscreenshot_scale = None
 
         # Mouse move. If not None, information about the current mouse
         # move.
@@ -1325,7 +1329,7 @@ class Interface:
 
         return rv
 
-    def kill_textures(self, keep_const_size=False):
+    def kill_textures(self, keep_const_size=False, recovering=False):
         """
         Kills all textures that have been loaded.
         """
@@ -1338,7 +1342,7 @@ class Interface:
         else:
             renpy.display.im.cache.clear()
 
-        renpy.gl2.assimp.free_memory()
+        renpy.gl2.assimp.free_memory(recovering=recovering)
         renpy.text.text.layout_cache_clear()
         renpy.display.video.texture.clear()
         renpy.display.render.free_memory()
@@ -1362,7 +1366,7 @@ class Interface:
         This is called when the window has been resized.
         """
 
-        self.kill_textures(keep_const_size=not self.display_reset)
+        self.kill_textures(keep_const_size=not self.display_reset, recovering=self.display_reset)
 
         if not renpy.mobile:
             pygame.key.stop_text_input()
@@ -1544,6 +1548,7 @@ class Interface:
             return
 
         if background and not renpy.emscripten:
+            self.bgscreenshot_scale = scale
             self.bgscreenshot_event.clear()
             self.bgscreenshot_needed = True
 
@@ -1554,7 +1559,7 @@ class Interface:
             self.bgscreenshot_surface = None
 
         else:
-            raw_surf = renpy.display.draw.screenshot(self.surftree)
+            raw_surf = renpy.display.draw.screenshot(self.surftree, scale=scale)
             if not renpy.emscripten:
                 precompress = renpy.config.save_compression_level == 1
                 try:
@@ -1568,7 +1573,8 @@ class Interface:
                     pass
             surf = raw_surf
 
-        surf = renpy.display.scale.smoothscale(surf, scale)
+        if surf.get_size() != (int(scale[0]), int(scale[1])):
+            surf = renpy.display.scale.smoothscale(surf, scale)
 
         renpy.display.render.mutated_surface(surf)
 
@@ -1606,7 +1612,12 @@ class Interface:
             return
 
         self.bgscreenshot_needed = False
-        self.bgscreenshot_surface = renpy.display.draw.screenshot(self.surftree)
+        scale = getattr(self, "bgscreenshot_scale", None)
+        self.bgscreenshot_scale = None
+        if scale is None:
+            self.bgscreenshot_surface = renpy.display.draw.screenshot(self.surftree)
+        else:
+            self.bgscreenshot_surface = renpy.display.draw.screenshot(self.surftree, scale=scale)
         self.bgscreenshot_event.set()
 
     def get_screenshot(self):
@@ -1673,9 +1684,9 @@ class Interface:
         if not self.started:
             return
 
-        surf = renpy.display.draw.screenshot(self.surftree)
+        surf = renpy.display.draw.screenshot(self.surftree, scale=size)
 
-        if size is not None:
+        if size is not None and surf.get_size() != (int(size[0]), int(size[1])):
             surf = renpy.display.scale.smoothscale(surf, size)
 
         renpy.display.render.mutated_surface(surf)

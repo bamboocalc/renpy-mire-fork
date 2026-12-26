@@ -770,7 +770,7 @@ class SWDraw(object):
 
         return pygame.mouse.set_pos([x, y])
 
-    def screenshot(self, surftree):
+    def screenshot(self, surftree, scale=None):
         """
         Returns a pygame surface containing a screenshot.
         """
