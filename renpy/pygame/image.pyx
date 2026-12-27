@@ -38,6 +38,14 @@ cdef extern from "pygame/qoi_decode.h":
 
 cdef extern from "pygame/rlz4_decode.h":
     SDL_Surface *Pygame_SDL3_LoadRLZ4_IO(SDL_IOStream *, int *) nogil
+    int Pygame_SDL3_LoadRLZ4_Ex_IO(
+        SDL_IOStream *,
+        int,
+        int *,
+        SDL_Surface **,
+        Uint8 **,
+        int *,
+        int *) nogil
 
 
 def init() -> None:
@@ -68,9 +76,10 @@ cdef bytes process_namehint(object namehint):
     return hint.upper()
 
 
-def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) -> Surface:
+def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None, *, allow_rg8: bool = False) -> Surface | RG8Image:
     """
-    Loads an image from `fi`, and returns it as a Surface.
+    Loads an image from `fi`, and returns it as a Surface (or RG8Image when
+    `allow_rg8` is True and the file is a packed 2-channel RLZ4 image).
 
     `fi`
         A filename or file-like object to load the image from.
@@ -82,10 +91,20 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
     `size`
         A width, height tuple that specifies the size the image is loaded
         at. This is only supported for SVG images.
+
+    `allow_rg8`
+        If True, a 2-channel RLZ4 file is returned directly as a packed RG8Image
+        without expanding to RGBA32.
     """
 
-    cdef SDL_Surface *img
+    cdef SDL_Surface *img = NULL
     cdef SDL_Surface *new_surface
+    cdef Uint8 *rg8_pixels = NULL
+    cdef int rg8_w = 0
+    cdef int rg8_h = 0
+    cdef int c_allow_rg8 = 1 if allow_rg8 else 0
+    cdef int rlz4_rc = 0
+    cdef RG8Image rg8
 
     cdef int width
     cdef int height
@@ -121,7 +140,8 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
 
         elif ext == b"RLZ4":
             with nogil:
-                img = Pygame_SDL3_LoadRLZ4_IO(iostream, &known_opaque)
+                rlz4_rc = Pygame_SDL3_LoadRLZ4_Ex_IO(
+                    iostream, c_allow_rg8, &known_opaque, &img, &rg8_pixels, &rg8_w, &rg8_h)
 
         elif ext:
             with nogil:
@@ -134,7 +154,15 @@ def load(fi: object, namehint: str = "", size: tuple[int, int] | None = None) ->
     finally:
         SDL_CloseIO(iostream)
 
-    if img == NULL:
+    if rg8_pixels != NULL:
+        if rlz4_rc != 0:
+            SDL_free(rg8_pixels)
+            raise error()
+        rg8 = RG8Image(())
+        rg8.take_pixels(rg8_w, rg8_h, rg8_pixels)
+        return rg8
+
+    if rlz4_rc != 0 or img == NULL:
         raise error()
 
     cdef bint opaque

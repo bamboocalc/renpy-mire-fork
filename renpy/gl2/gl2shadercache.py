@@ -63,6 +63,25 @@ def predict_shader(partnames, cache=None):
     cache.predict(partnames)
 
 
+def enqueue_predicted_shader(partnames, cache=None):
+    """Thread-safe queue for raw shader part tuples discovered on worker threads."""
+    if not renpy.config.predict_shaders:
+        return
+
+    if isinstance(partnames, str):
+        partnames = (partnames,)
+    else:
+        partnames = tuple(partnames)
+
+    if cache is None:
+        cache = _get_shader_cache()
+
+    if cache is None:
+        return
+
+    cache.enqueue_predict(partnames)
+
+
 def has_predicted_shaders(cache=None):
     if cache is None:
         cache = _get_shader_cache()
@@ -72,13 +91,14 @@ def has_predicted_shaders(cache=None):
 
     if not renpy.config.predict_shaders:
         cache.predicted.clear()
+        cache._queued_predictions.clear()
 
-        return False
+        return bool(cache.in_flight)
 
-    return bool(cache.predicted)
+    return bool(cache.predicted or cache.in_flight or cache._queued_predictions)
 
 
-def preload_predicted_shader(cache=None):
+def preload_predicted_shader(cache=None, nonblocking=False):
     if cache is None:
         cache = _get_shader_cache()
 
@@ -87,10 +107,14 @@ def preload_predicted_shader(cache=None):
 
     if not renpy.config.predict_shaders:
         cache.predicted.clear()
+        cache._queued_predictions.clear()
+
+        if cache.in_flight:
+            return cache.preload_predicted(nonblocking=nonblocking)
 
         return False
 
-    return cache.preload_predicted()
+    return cache.preload_predicted(nonblocking=nonblocking)
 
 
 # The name of the variable a fragment shader writes its color to, when the
@@ -1302,6 +1326,7 @@ MAX_PROGRAM_BINARY_SIZE = 16 * 1024 * 1024
 MAX_PROGRAM_SOURCE_SIZE = 4 * 1024 * 1024
 MAX_PROGRAM_VARIABLES_SIZE = 1024 * 1024
 MAX_PROGRAM_CACHE_SIZE = 256 * 1024 * 1024
+MAX_INFLIGHT_SHADERS = 16
 
 
 def shader_program_key(partnames, version):
@@ -1370,7 +1395,7 @@ class ShaderCache(object):
     loading the shaders back into the cache.
     """
 
-    def __init__(self, filename, gles, glsl_version=None, driver=None, binary_supported=False):
+    def __init__(self, filename, gles, glsl_version=None, driver=None, binary_supported=False, parallel_compile=False):
         # The filename that we'll load the list of shaders from, and
         # persist it to.
         self.filename = filename
@@ -1422,7 +1447,11 @@ class ShaderCache(object):
         self.program_cache_loaded = False
         self.program_cache_dirty = False
         self.next_program_cache_save = 0.0
-        self.program_binary_supported = binary_supported and renpy.config.gl_program_cache
+        program_cache_enabled = renpy.config.gl_program_cache
+        if program_cache_enabled is None:
+            program_cache_enabled = not (renpy.mobile or renpy.emscripten)
+        self.program_binary_supported = binary_supported and bool(program_cache_enabled)
+        self.parallel_compile = bool(parallel_compile) and os.environ.get("RENPY_GL_PARALLEL_SHADER_COMPILE") != "0"
         self.program_cache_size = 0
 
         if self.program_binary_supported and driver is not None and renpy.config.savedir is not None:
@@ -1437,6 +1466,12 @@ class ShaderCache(object):
 
         # Shader combinations waiting to be compiled in prediction order.
         self.predicted = collections.OrderedDict()
+
+        # In-flight async shader compilations: normalized -> (program, partnames, version, recipe_digest).
+        self.in_flight = collections.OrderedDict()
+
+        # Raw shader tuples enqueued from worker threads (drained on the main thread).
+        self._queued_predictions = collections.deque()
 
     def load_program_cache(self):
         if self.program_cache_loaded:
@@ -1583,7 +1618,13 @@ class ShaderCache(object):
 
     def save_program_cache_if_idle(self):
         """Checkpoint one batch of newly compiled programs during idle time."""
-        if not self.program_cache_dirty or self.predicted or not self.program_binary_supported:
+        if (
+            not self.program_cache_dirty
+            or self.predicted
+            or self.in_flight
+            or self._queued_predictions
+            or not self.program_binary_supported
+        ):
             return
 
         now = time.monotonic()
@@ -1681,6 +1722,17 @@ class ShaderCache(object):
 
         return tuple(sorted(i for i in rv if not is_ordered(i))) + tuple(i for i in rv if is_ordered(i))
 
+    def enqueue_predict(self, partnames):
+        self._queued_predictions.append(partnames)
+
+    def _drain_queued_predictions(self):
+        while self._queued_predictions:
+            try:
+                partnames = self._queued_predictions.popleft()
+            except IndexError:
+                break
+            self.predict(partnames)
+
     def predict(self, partnames):
         partnames = self._filter_partnames(partnames)
 
@@ -1689,107 +1741,45 @@ class ShaderCache(object):
 
         normalized = self._normalize_partnames(partnames)
 
-        if normalized in self.cache:
+        if normalized in self.cache or normalized in self.in_flight:
             return
 
         self.predicted.setdefault(normalized, partnames)
 
-    def preload_predicted(self):
-        while self.predicted:
-            normalized, partnames = self.predicted.popitem(last=False)
+    def _recipe(self, sortedpartnames, version):
+        if self.program_binary_supported:
+            return shader_recipe_digest(sortedpartnames, self.gles, version)
 
-            if normalized in self.cache:
-                continue
+        return None
 
-            try:
-                self._get_filtered(partnames)
-            except Exception:
-                if renpy.config.debug_prediction:
-                    raise
-
-            return True
-
-        return False
-
-    def get(self, partnames):
-        """
-        Gets a shader, creating it if necessary.
-
-        `partnames`
-            A tuple of strings, giving the names of the shader parts to include in
-            the cache.
-        """
-
-        if renpy.config.shader_part_filter is not None:
-            partnames = self._filter_partnames(partnames)
-
-        rv = self.cache.get(partnames, None)
-
-        if rv is not None:
-            return rv
-
-        return self._get_filtered(partnames)
-
-    def _get_filtered(self, partnames):
-        rv = self.cache.get(partnames, None)
-
-        if rv is not None:
-            return rv
-
-        sortedpartnames = self._normalize_partnames(partnames)
-
-        rv = self.cache.get(sortedpartnames, None)
-        if rv is not None:
-            self.cache[partnames] = rv
-            return rv
-
-        from renpy.gl2.gl2shader import Program, ShaderError
-
-        def recipe(version):
-            if self.program_binary_supported:
-                return shader_recipe_digest(sortedpartnames, self.gles, version)
-
+    def _cached_program(self, sortedpartnames, version, recipe_digest):
+        if not self.program_binary_supported:
             return None
 
-        def cached_program(version, recipe_digest):
-            if not self.program_binary_supported:
+        from renpy.gl2.gl2shader import Program
+
+        key = shader_program_key(sortedpartnames, version)
+
+        try:
+            entry = self.get_program_binary(sortedpartnames, version, recipe_digest)
+
+            if entry is None:
                 return None
 
-            key = shader_program_key(sortedpartnames, version)
+            binary, vertex, fragment, variable_specs = entry
+            rv = Program(sortedpartnames, vertex, fragment, variable_specs)
 
-            try:
-                entry = self.get_program_binary(sortedpartnames, version, recipe_digest)
+            if rv.load_binary(binary):
+                return rv
+        except Exception:
+            renpy.display.log.write("Could not load cached shader program %r.", sortedpartnames)
+            renpy.display.log.exception()
 
-                if entry is None:
-                    return None
+        self.discard_program_binary(key)
 
-                binary, vertex, fragment, variable_specs = entry
-                rv = Program(sortedpartnames, vertex, fragment, variable_specs)
+        return None
 
-                if rv.load_binary(binary):
-                    return rv
-            except Exception:
-                renpy.display.log.write("Could not load cached shader program %r.", sortedpartnames)
-                renpy.display.log.exception()
-
-            self.discard_program_binary(key)
-
-            return None
-
-        current_recipe = recipe(self.version)
-        rv = cached_program(self.version, current_recipe)
-
-        if rv is not None:
-            self.cache[partnames] = rv
-            self.cache[sortedpartnames] = rv
-
-            self.dirty = True
-
-            return rv
-
-        # If the cache missed entirely, we have to generate the source code for the
-        # shaders.
-
+    def _generate_sources(self, sortedpartnames, version):
         vertex_variables = []
         vertex_parts = []
         vertex_functions = []
@@ -1855,59 +1845,242 @@ class ShaderCache(object):
         # consistent once both stages have been considered together.
         vertex_variables, fragment_variables = link_variables(vertex_variables, fragment_variables)
 
-        def build(version, recipe_digest, check_cache):
-            if check_cache:
-                cached = cached_program(version, recipe_digest)
+        vertex = source(vertex_variables, vertex_parts, vertex_functions, False, self.gles, version)
+        fragment = source(fragment_variables, fragment_parts, fragment_functions, True, self.gles, version)
 
-                if cached is not None:
-                    return cached
+        self.log_shader("vertex", sortedpartnames, vertex)
+        self.log_shader("fragment", sortedpartnames, fragment)
 
-            vertex = source(vertex_variables, vertex_parts, vertex_functions, False, self.gles, version)
-            fragment = source(fragment_variables, fragment_parts, fragment_functions, True, self.gles, version)
+        return vertex, fragment
 
-            self.log_shader("vertex", sortedpartnames, vertex)
-            self.log_shader("fragment", sortedpartnames, fragment)
+    def _compile_fallback(self, sortedpartnames, failed_version, error):
+        from renpy.gl2.gl2shader import Program
 
+        dialect = max(shader_part[i].minimum_dialect for i in sortedpartnames)
+        fallback = dialect_version(self.gles, dialect)
+
+        if self.pinned or (fallback >= failed_version):
+            raise error
+
+        fallback_recipe = self._recipe(sortedpartnames, fallback)
+        rv = self._cached_program(sortedpartnames, fallback, fallback_recipe)
+
+        if rv is None:
+            vertex, fragment = self._generate_sources(sortedpartnames, fallback)
             rv = Program(sortedpartnames, vertex, fragment)
 
             if self.program_binary_supported:
                 rv.make_binary_retrievable()
 
             rv.load()
-            self.store_program_binary(sortedpartnames, version, recipe_digest, rv)
+            self.store_program_binary(sortedpartnames, fallback, fallback_recipe, rv)
+
+        self.version = fallback
+
+        renpy.display.log.write(
+            "Shader %r did not compile as GLSL %s, so shaders will be emitted as GLSL %s "
+            "for the rest of this session. This system reports supporting GLSL %s. The error was: %s",
+            sortedpartnames,
+            failed_version,
+            fallback,
+            self.glsl_version,
+            error,
+        )
+
+        return rv
+
+    def _finalize_in_flight(self, sortedpartnames, entry):
+        from renpy.gl2.gl2shader import ShaderError
+
+        program, partnames, version, recipe_digest = entry
+
+        try:
+            program.finish_load()
+            self.store_program_binary(sortedpartnames, version, recipe_digest, program)
+            rv = program
+        except ShaderError as e:
+            rv = self._compile_fallback(sortedpartnames, version, e)
+
+        self.cache[partnames] = rv
+        self.cache[sortedpartnames] = rv
+        self.dirty = True
+
+        return rv
+
+    def preload_predicted(self, nonblocking=False):
+        self._drain_queued_predictions()
+
+        # Finalize any completed asynchronous compilation first.
+        for normalized, entry in list(self.in_flight.items()):
+            if entry[0].is_ready():
+                del self.in_flight[normalized]
+                try:
+                    self._finalize_in_flight(normalized, entry)
+                except Exception:
+                    if renpy.config.debug_prediction:
+                        raise
+                return True
+
+        if self.parallel_compile:
+            from renpy.gl2.gl2shader import Program
+
+            while self.predicted:
+                if len(self.in_flight) >= MAX_INFLIGHT_SHADERS:
+                    break
+
+                normalized, partnames = self.predicted.popitem(last=False)
+
+                if normalized in self.cache or normalized in self.in_flight:
+                    continue
+
+                try:
+                    current_recipe = self._recipe(normalized, self.version)
+                    cached = self._cached_program(normalized, self.version, current_recipe)
+                    if cached is not None:
+                        self.cache[partnames] = cached
+                        self.cache[normalized] = cached
+                        self.dirty = True
+                        return True
+
+                    vertex, fragment = self._generate_sources(normalized, self.version)
+                    program = Program(normalized, vertex, fragment)
+
+                    if self.program_binary_supported:
+                        program.make_binary_retrievable()
+
+                    program.start_load()
+                    self.in_flight[normalized] = (program, partnames, self.version, current_recipe)
+                    return True
+                except Exception:
+                    if renpy.config.debug_prediction:
+                        raise
+                    return True
+
+            return False
+
+        if nonblocking:
+            if not self.program_binary_supported or not self.predicted:
+                return False
+
+            self.load_program_cache()
+            if not self.program_cache:
+                return False
+
+            for normalized, partnames in list(self.predicted.items()):
+                if normalized in self.cache:
+                    del self.predicted[normalized]
+                    continue
+
+                key = shader_program_key(normalized, self.version)
+                if key not in self.program_cache:
+                    continue
+
+                try:
+                    current_recipe = self._recipe(normalized, self.version)
+                    cached = self._cached_program(normalized, self.version, current_recipe)
+                except Exception:
+                    if renpy.config.debug_prediction:
+                        raise
+                    cached = None
+
+                if cached is not None:
+                    del self.predicted[normalized]
+                    self.cache[partnames] = cached
+                    self.cache[normalized] = cached
+                    self.dirty = True
+                    return True
+
+            return False
+
+        while self.predicted:
+            normalized, partnames = self.predicted.popitem(last=False)
+
+            if normalized in self.cache:
+                continue
+
+            try:
+                self._get_filtered(partnames)
+            except Exception:
+                if renpy.config.debug_prediction:
+                    raise
+
+            return True
+
+        return False
+
+    def get(self, partnames):
+        """
+        Gets a shader, creating it if necessary.
+
+        `partnames`
+            A tuple of strings, giving the names of the shader parts to include in
+            the cache.
+        """
+
+        if renpy.config.shader_part_filter is not None:
+            partnames = self._filter_partnames(partnames)
+
+        rv = self.cache.get(partnames, None)
+
+        if rv is not None:
+            return rv
+
+        return self._get_filtered(partnames)
+
+    def _get_filtered(self, partnames):
+        rv = self.cache.get(partnames, None)
+
+        if rv is not None:
+            return rv
+
+        sortedpartnames = self._normalize_partnames(partnames)
+
+        rv = self.cache.get(sortedpartnames, None)
+        if rv is not None:
+            self.cache[partnames] = rv
+            return rv
+
+        in_flight = self.in_flight.pop(sortedpartnames, None)
+        if in_flight is not None:
+            self.predicted.pop(sortedpartnames, None)
+            rv = self._finalize_in_flight(sortedpartnames, in_flight)
+            self.cache[partnames] = rv
+            return rv
+
+        self.predicted.pop(sortedpartnames, None)
+
+        from renpy.gl2.gl2shader import Program, ShaderError
+
+        current_recipe = self._recipe(sortedpartnames, self.version)
+        rv = self._cached_program(sortedpartnames, self.version, current_recipe)
+
+        if rv is not None:
+            self.cache[partnames] = rv
+            self.cache[sortedpartnames] = rv
+
+            self.dirty = True
 
             return rv
 
+        # If the cache missed entirely, we have to generate the source code for the
+        # shaders.
+
         try:
-            rv = build(self.version, current_recipe, False)
+            vertex, fragment = self._generate_sources(sortedpartnames, self.version)
+            rv = Program(sortedpartnames, vertex, fragment)
+
+            if self.program_binary_supported:
+                rv.make_binary_retrievable()
+
+            rv.load()
+            self.store_program_binary(sortedpartnames, self.version, current_recipe, rv)
 
         except ShaderError as e:
             # The context claimed to support the version we picked, but this
             # shader didn't survive being emitted in it. Drop back to the oldest
             # dialect every part in it can be emitted in, for the rest of the
             # session.
-
-            dialect = max(shader_part[i].minimum_dialect for i in sortedpartnames)
-
-            fallback = dialect_version(self.gles, dialect)
-
-            if self.pinned or (fallback >= self.version):
-                raise
-
-            failed_version = self.version
-            fallback_recipe = recipe(fallback)
-            rv = build(fallback, fallback_recipe, True)
-            self.version = fallback
-
-            renpy.display.log.write(
-                "Shader %r did not compile as GLSL %s, so shaders will be emitted as GLSL %s "
-                "for the rest of this session. This system reports supporting GLSL %s. The error was: %s",
-                sortedpartnames,
-                failed_version,
-                fallback,
-                self.glsl_version,
-                e,
-            )
+            rv = self._compile_fallback(sortedpartnames, self.version, e)
 
         self.cache[partnames] = rv
         self.cache[sortedpartnames] = rv
@@ -2004,6 +2177,8 @@ class ShaderCache(object):
         self.cache.clear()
         self.missing.clear()
         self.predicted.clear()
+        self.in_flight.clear()
+        self._queued_predictions.clear()
 
     def log_shader(self, kind, partnames, text):
         """

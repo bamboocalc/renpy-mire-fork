@@ -18,7 +18,8 @@
 # 3. This notice may not be removed or altered from any source distribution.
 
 from cpython.buffer cimport PyBuffer_FillInfo
-from libc.string cimport memmove
+from libc.stdint cimport uintptr_t
+from libc.string cimport memcpy, memmove
 from .sdl cimport *
 
 from .color cimport map_color, get_color
@@ -100,6 +101,186 @@ BLEND_ALPHA_SDL2 = C_BLEND_ALPHA_SDL2
 
 # The total size of all allocated surfaces
 total_size = 0
+
+cdef inline int _row_first_opaque(
+        const Uint32 *row,
+        int limit,
+        Uint32 amask,
+        Uint64 amask64,
+        Uint32 amin,
+        bint fast_nonzero) noexcept nogil:
+    cdef int x = 0
+    if fast_nonzero:
+        if x < limit and ((<uintptr_t> (row + x)) & 7):
+            if row[x] & amask:
+                return x
+            x += 1
+        while x + 1 < limit:
+            if (<const Uint64 *> (row + x))[0] & amask64:
+                if row[x] & amask:
+                    return x
+                return x + 1
+            x += 2
+        if x < limit and (row[x] & amask):
+            return x
+        return -1
+
+    while x < limit:
+        if (row[x] & amask) >= amin:
+            return x
+        x += 1
+    return -1
+
+
+cdef inline int _row_last_opaque(
+        const Uint32 *row,
+        int start,
+        int end_inclusive,
+        Uint32 amask,
+        Uint64 amask64,
+        Uint32 amin,
+        bint fast_nonzero) noexcept nogil:
+    cdef int x = end_inclusive
+    if fast_nonzero:
+        if x >= start and ((<uintptr_t> (row + x)) & 7) == 0:
+            if row[x] & amask:
+                return x
+            x -= 1
+        while x - 1 >= start:
+            if (<const Uint64 *> (row + x - 1))[0] & amask64:
+                if row[x] & amask:
+                    return x
+                return x - 1
+            x -= 2
+        if x >= start and (row[x] & amask):
+            return x
+        return -1
+
+    while x >= start:
+        if (row[x] & amask) >= amin:
+            return x
+        x -= 1
+    return -1
+
+
+cdef class RG8Image:
+    """Packed two-channel (R, G) 8-bit image payload for lossless GL_RG8 texture upload."""
+
+    def __cinit__(self):
+        self.width = 0
+        self.height = 0
+        self.pixels = NULL
+        self.opaque = True
+
+    def __init__(self, size=(), data=None):
+        cdef int w, h
+        cdef Py_ssize_t nbytes
+        cdef const unsigned char[:] view
+        cdef unsigned char *buf
+
+        if size == ():
+            return
+
+        w, h = size
+        assert w >= 0
+        assert h >= 0
+        nbytes = <Py_ssize_t> w * <Py_ssize_t> h * 2
+
+        if data is not None:
+            view = memoryview(data)
+            if view.nbytes != nbytes:
+                raise ValueError(f"Expected {nbytes} bytes for {w}x{h} RG8Image, got {view.nbytes}.")
+
+        if nbytes > 0:
+            buf = <unsigned char *> SDL_malloc(<size_t> nbytes)
+            if buf == NULL:
+                raise MemoryError()
+            if data is not None:
+                memcpy(buf, &view[0], <size_t> nbytes)
+            self.pixels = buf
+
+        self.width = w
+        self.height = h
+        self.opaque = True
+
+    def __dealloc__(self):
+        if self.pixels != NULL:
+            SDL_free(self.pixels)
+            self.pixels = NULL
+
+    cdef void take_pixels(self, int width, int height, unsigned char *pixels):
+        if self.pixels != NULL:
+            SDL_free(self.pixels)
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+        self.opaque = True
+
+    def get_size(self):
+        return (self.width, self.height)
+
+    def get_width(self):
+        return self.width
+
+    def get_height(self):
+        return self.height
+
+    def __sizeof__(self):
+        if self.pixels != NULL:
+            return <Py_ssize_t> self.width * <Py_ssize_t> self.height * 2
+        return 0
+
+    def __getbuffer__(self, Py_buffer *buffer, int flags):
+        cdef void *pixels = NULL
+        cdef Py_ssize_t size = 0
+
+        if self.pixels != NULL and self.width > 0 and self.height > 0:
+            pixels = self.pixels
+            size = <Py_ssize_t> self.width * <Py_ssize_t> self.height * 2
+
+        PyBuffer_FillInfo(buffer, self, pixels, size, True, flags)
+
+    def to_surface(self):
+        """Expands packed (R, G) pixels to an opaque RGBA32 Surface with B=0 and A=255."""
+        cdef Py_ssize_t count = <Py_ssize_t> self.width * <Py_ssize_t> self.height
+        cdef Py_ssize_t i
+        cdef Uint8 *src
+        cdef Uint8 *dst
+        cdef Uint8 *rgba
+        cdef SDL_Surface *sdl_surf
+        cdef Surface rv
+
+        if self.width <= 0 or self.height <= 0 or self.pixels == NULL:
+            rv = Surface((self.width, self.height))
+            rv.opaque = True
+            return rv
+
+        rgba = <Uint8 *> SDL_malloc(<size_t> count * 4)
+        if rgba == NULL:
+            raise MemoryError()
+
+        src = self.pixels
+        dst = rgba
+        with nogil:
+            for i in range(count):
+                dst[0] = src[0]
+                dst[1] = src[1]
+                dst[2] = 0
+                dst[3] = 255
+                src += 2
+                dst += 4
+
+        sdl_surf = SDL_CreateSurfaceFrom(self.width, self.height, SDL_PIXELFORMAT_RGBA32, rgba, self.width * 4)
+        if sdl_surf == NULL:
+            SDL_free(rgba)
+            raise error()
+
+        sdl_surf.flags &= ~SDL_SURFACE_PREALLOCATED
+        rv = Surface(())
+        rv.take_surface(sdl_surf)
+        rv.opaque = True
+        return rv
+
 
 cdef class Surface:
 
@@ -915,73 +1096,81 @@ cdef class Surface:
         cdef const SDL_PixelFormatDetails *format = SDL_GetPixelFormatDetails(self.sdl_surface.format)
 
         cdef Uint32 amask = format.Amask
+        cdef int w = self.sdl_surface.w
+        cdef int h = self.sdl_surface.h
+
+        if (not amask) or (w == 0) or (h == 0) or (min_alpha <= 0):
+            return Rect((0, 0, w, h))
+
         cdef Uint32 amin = (0x01010101 * min_alpha) & amask
+        cdef bint fast_nonzero = (min_alpha == 1 and amin == (<Uint32> 0x01010101 & amask))
+        cdef Uint64 amask64 = (<Uint64> amask) | ((<Uint64> amask) << 32)
+        cdef Py_ssize_t pitch = self.sdl_surface.pitch
 
-        cdef int x
         cdef int y
-        cdef int w
-        cdef int h
-
-        cdef int minx = self.sdl_surface.w - 1
-        cdef int maxx = 0
-        cdef int miny = self.sdl_surface.h - 1
-        cdef int maxy = 0
+        cdef int fx
+        cdef int lx
+        cdef int minx = 0
+        cdef int maxx = w - 1
+        cdef int miny = 0
+        cdef int maxy = h - 1
+        cdef bint found = False
 
         cdef Uint32 *row
-
         cdef Uint32 topleft
         cdef Uint32 botright
-
-        if (not amask) or (self.sdl_surface.w == 0) or (self.sdl_surface.h == 0):
-            return Rect((0, 0, self.sdl_surface.w, self.sdl_surface.h))
-
-
         cdef Uint8 *pixels = <Uint8 *> self.sdl_surface.pixels
 
         with nogil:
 
-            topleft = (<Uint32*> pixels)[0]
-            botright = (<Uint32*> (pixels + self.sdl_surface.pitch * (self.sdl_surface.h - 1)))[self.sdl_surface.w - 1]
+            topleft = (<Uint32 *> pixels)[0]
+            botright = (<Uint32 *> (pixels + pitch * (h - 1)))[w - 1]
 
-            if ((topleft & amask) > amin) and ((botright & amask) > amin):
-
-                # Bounding box covers image.
-
-                minx = 0
-                miny = 0
-                maxx = self.sdl_surface.w - 1
-                maxy = self.sdl_surface.h - 1
-
+            if ((topleft & amask) >= amin) and ((botright & amask) >= amin):
+                found = True
             else:
+                for y in range(h):
+                    row = <Uint32 *> (pixels + pitch * y)
+                    fx = _row_first_opaque(row, w, amask, amask64, amin, fast_nonzero)
+                    if fx >= 0:
+                        found = True
+                        miny = y
+                        minx = fx
+                        maxx = _row_last_opaque(row, fx, w - 1, amask, amask64, amin, fast_nonzero)
+                        break
 
-                # Bounding box is smaller than image.
+                if found:
+                    maxy = miny
+                    for y in range(h - 1, miny, -1):
+                        row = <Uint32 *> (pixels + pitch * y)
+                        fx = _row_first_opaque(row, w, amask, amask64, amin, fast_nonzero)
+                        if fx >= 0:
+                            maxy = y
+                            if fx < minx:
+                                minx = fx
+                            if maxx < w - 1:
+                                lx = _row_last_opaque(row, maxx + 1, w - 1, amask, amask64, amin, fast_nonzero)
+                                if lx > maxx:
+                                    maxx = lx
+                            break
 
-                for y in range(self.sdl_surface.h):
-                    row = <Uint32*> (pixels + self.sdl_surface.pitch * y)
+                    for y in range(miny + 1, maxy):
+                        if minx == 0 and maxx == w - 1:
+                            break
+                        row = <Uint32 *> (pixels + pitch * y)
+                        if minx > 0:
+                            fx = _row_first_opaque(row, minx, amask, amask64, amin, fast_nonzero)
+                            if fx >= 0:
+                                minx = fx
+                        if maxx < w - 1:
+                            lx = _row_last_opaque(row, maxx + 1, w - 1, amask, amask64, amin, fast_nonzero)
+                            if lx >= 0:
+                                maxx = lx
 
-                    for x in range(self.sdl_surface.w):
-
-                        if (row[x] & amask) >= amin:
-
-                            if minx > x:
-                                minx = x
-                            if miny > y:
-                                miny = y
-                            if maxx < x:
-                                maxx = x
-                            if maxy < y:
-                                maxy = y
-
-        # Totally empty surface.
-        if minx > maxx:
+        if not found:
             return Rect((0, 0, 0, 0))
 
-        x = minx
-        y = miny
-        w = min(maxx - minx + 1, self.sdl_surface.w - x)
-        h = min(maxy - miny + 1, self.sdl_surface.h - y)
-
-        return Rect((x, y, w, h))
+        return Rect((minx, miny, maxx - minx + 1, maxy - miny + 1))
 
     def get_view(self, kind='2'):
         raise error("Surface.get_view is not supported.")

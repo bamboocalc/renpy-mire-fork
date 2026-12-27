@@ -32,6 +32,9 @@ cdef class Program:
 
     # The number of the OpenGL program created.
     cdef public GLuint program
+    cdef public GLuint vertex_shader
+    cdef public GLuint fragment_shader
+    cdef public bint compiling
 
     # The text of the vertex and fragment shaders.
     cdef public object vertex
@@ -44,6 +47,10 @@ cdef class Program:
     # Objects used to set attributes and uniforms.
     cdef public list attributes
     cdef public list uniform_setters
+
+    cdef GLuint _create_shader(self, GLenum shader_type, source) except 0
+
+    cdef void _check_shader_status(self, GLuint shader, source) except *
 
     cdef GLuint load_shader(self, GLenum shader_type, source) except 0
 

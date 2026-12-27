@@ -100,8 +100,8 @@ def test_screen_node_pauses_only_when_yield_prediction(mocker, predicting, yield
     assert context.scope == {"ran": True}
 
 
-def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_until_expensive(mocker):
-    """prediction_task starts assimp.finish_predict, exits instead of spinning when not expensive, and compiles when expensive."""
+def test_prediction_finishes_assimp_before_shaders_and_uses_nonblocking_when_not_expensive(mocker):
+    """prediction_task finishes assimp before shaders, uses nonblocking preload when busy, and exits if no progress."""
     events = []
     mocker.patch.object(renpy.display.render, "check_at_shutdown", create=True)
     mocker.patch.object(renpy.display.im.cache, "start_prediction")
@@ -111,9 +111,12 @@ def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_unt
     remaining_shaders = [1]
     mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: remaining_shaders[0] > 0)
 
-    def compile_one():
+    def compile_one(nonblocking=False):
+        events.append(("shader", nonblocking))
+        if nonblocking:
+            return False
         remaining_shaders[0] -= 1
-        events.append(("shader", renpy.game.interface.tasks_expensive))
+        return True
 
     mocker.patch.object(renpy.gl2.gl2shadercache, "preload_predicted_shader", side_effect=compile_one)
     iface = SimpleNamespace(tasks_expensive=False)
@@ -131,22 +134,27 @@ def test_prediction_finishes_assimp_before_shaders_and_defers_shader_compile_unt
 
     task = predict.prediction_task(root)
     assert list(task) == [None]
-    assert events == ["assimp"]
+    assert events == ["assimp", ("shader", True)]
+    assert remaining_shaders[0] == 1
 
     iface.tasks_expensive = True
     list(predict.prediction_task(root))
-    assert events == ["assimp", "assimp", ("shader", True)]
+    assert events == ["assimp", ("shader", True), "assimp", ("shader", False)]
+    assert remaining_shaders[0] == 0
 
 
-def test_run_tasks_drains_predicted_shaders_only_when_expensive(mocker):
-    """Interface.run_tasks compiles predicted shaders during expensive idle turns and never spins when not expensive."""
-    compiled = []
+def test_run_tasks_uses_nonblocking_shader_preload_when_not_expensive(mocker):
+    """Interface.run_tasks passes nonblocking=True when busy (no spin on False) and nonblocking=False when expensive."""
+    calls = []
     remaining = [2]
     mocker.patch.object(renpy.gl2.gl2shadercache, "has_predicted_shaders", side_effect=lambda: remaining[0] > 0)
 
-    def compile_one():
+    def compile_one(nonblocking=False):
+        calls.append(nonblocking)
+        if nonblocking:
+            return False
         remaining[0] -= 1
-        compiled.append(1)
+        return True
 
     mocker.patch.object(renpy.gl2.gl2shadercache, "preload_predicted_shader", side_effect=compile_one)
     mocker.patch.object(renpy.asynctask, "run_for_ns", return_value=False)
@@ -162,9 +170,9 @@ def test_run_tasks_drains_predicted_shaders_only_when_expensive(mocker):
         prediction_task=None,
     )
     renpy.display.core.Interface.run_tasks(iface, False)
-    assert compiled == []
+    assert calls == [True]
     assert remaining[0] == 2
 
     renpy.display.core.Interface.run_tasks(iface, True)
-    assert compiled == [1, 1]
+    assert calls == [True, False, False]
     assert remaining[0] == 0

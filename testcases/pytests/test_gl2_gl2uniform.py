@@ -74,3 +74,14 @@ def test_depth_samplers_are_highp() -> None:
 
     assert {name for _precision, name in declared} == depth
     assert sorted({name for precision, name in declared if precision != "highp"}) == []
+
+
+def test_array_setter_rejects_negative_length():
+    """ArraySetter rejects negative lengths before allocating scratch and previous comparison buffers."""
+    from renpy.gl2 import gl2uniform
+
+    with pytest.raises(ValueError, match="negative"):
+        gl2uniform.FloatArraySetter("u_arr", "float", 0, None, -1)
+
+    setter = gl2uniform.FloatArraySetter("u_arr", "float", 0, None, 0)
+    assert isinstance(setter, gl2uniform.ArraySetter)

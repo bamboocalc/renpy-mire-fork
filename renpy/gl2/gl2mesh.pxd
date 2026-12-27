@@ -98,3 +98,23 @@ cdef class Mesh:
     cdef unsigned long long draw_frame
 
     cdef void upload_buffers(self, GLStateCache cache, GLuint* vbo, GLuint* abo, GLuint* ibo) noexcept nogil
+
+    cpdef bint can_preupload(self, unsigned long long generation)
+
+    cpdef tuple upload_static_buffers_worker(self)
+
+    cpdef bint commit_preuploaded_buffers(
+        self,
+        GLStateCache cache,
+        unsigned long long generation,
+        GLuint vbo,
+        GLsizeiptr vbo_size,
+        GLuint abo,
+        GLsizeiptr abo_size,
+        GLuint ibo,
+        GLsizeiptr ibo_size,
+        int points,
+        int triangles,
+    )
+
+    cpdef bint preupload_buffers(self, GLStateCache cache)

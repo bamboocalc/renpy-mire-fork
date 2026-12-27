@@ -2759,14 +2759,22 @@ class Interface:
             if renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
                 shader_deadline = time.perf_counter_ns() + 10_000_000
                 while renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
-                    renpy.gl2.gl2shadercache.preload_predicted_shader()
+                    if not renpy.gl2.gl2shadercache.preload_predicted_shader():
+                        break
                     if time.perf_counter_ns() >= shader_deadline:
                         break
             cache = getattr(renpy.display.draw, "shader_cache", None)
-            if renpy.config.gl_program_cache and getattr(cache, "program_cache_dirty", False) and not self.event_peek(False):
+            if getattr(cache, "program_binary_supported", False) and getattr(cache, "program_cache_dirty", False) and not self.event_peek(False):
                 cache.save_program_cache_if_idle()
             renpy.plog(1, "end tasks (expensive)")
         else:
+            if renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
+                shader_deadline = time.perf_counter_ns() + 2_000_000
+                while renpy.gl2.gl2shadercache.has_predicted_shaders() and not self.event_peek(False):
+                    if not renpy.gl2.gl2shadercache.preload_predicted_shader(nonblocking=True):
+                        break
+                    if time.perf_counter_ns() >= shader_deadline:
+                        break
             renpy.plog(1, "end tasks (inexpensive)")
 
 

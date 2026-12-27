@@ -58,6 +58,7 @@ init -1100 python:
             config.live2d_physics = False
             config.live2d_old_beziers = True
             config.blur_virtual_pixels = False
+            config.gl_program_cache = False
 
         if version <= (8, 4, 99):
             config.images_directory = "images"

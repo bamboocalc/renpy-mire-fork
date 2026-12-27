@@ -33,6 +33,18 @@ especially on mobile devices:
 * When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
   drawing is done, which saves memory bandwidth on mobile GPUs.
 
+GL2 texture loading, shader compilation, and 3D glTF rendering are faster:
+
+* Texture loading uses reusable PBO rings, immutable ``glTexStorage2D`` storage with fences on GLES 3.0+,
+  time-budgeted chunked uploads, a 4-item upload worker queue, decode backpressure, decode-thread premultiplication,
+  and lossless 2-channel ``GL_RG8`` uploads for RG8 ``RLZ4`` textures.
+* Shader compilation runs asynchronously when ``GL_KHR_parallel_shader_compile`` is available, preloads shaders
+  during inexpensive frames without starving, caches shader program binaries on desktop by default
+  (:var:`config.gl_program_cache`), and pre-uploads static ``Mesh3`` buffers on the worker thread.
+* 3D scenes sort opaque ``Mesh3`` draws front-to-back, cache uniform array and matrix-getter updates, guard
+  optional PBR texture fetches with presence uniforms, use depth-only shaders for opaque shadow casters, cache
+  static ``GLTFModel`` subtrees and shadow caster signatures, and reuse deformed ``Mesh3`` buffers across frames.
+
 Repeatable Shader Parts
 -----------------------
 

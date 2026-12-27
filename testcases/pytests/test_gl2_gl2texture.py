@@ -427,3 +427,454 @@ def test_upload_queue_reorders_without_retaining_or_rescanning_textures(loader, 
     assert [queue.pop_next() for _ in range(8)] == textures[1:]
     assert queue.pop_next() is None
     assert all(tex._upload_priority.call_count == 1 for tex in textures)
+
+
+def test_worker_threshold_uses_pixels_when_chunk_size_set(loader, mocker):
+    """Setting texture_upload_chunk_size must not kick 1K/2K textures off the background upload worker."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    submitted = []
+    synced = []
+    mocker.patch.object(renpy, "linux", True)
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 8 * 1024 * 1024)
+    worker = SimpleNamespace(submit=lambda tex: (submitted.append((tex.width, tex.height)), Future())[1])
+    mocker.patch.object(renpy.gl2.gl2texture, "_SurfaceUploadWorker", return_value=worker)
+
+    for size in ((256, 256), (1024, 1024), (2048, 2048)):
+        tex = Texture(size, loader)
+        tex.from_surface(renpy.display.pgrender.surface(size, True), {"mipmap": False})
+        mocker.patch.object(
+            tex, "load",
+            side_effect=lambda partial=False, s=size, t=tex: (synced.append(s), setattr(t, "loaded", True)),
+        )
+
+    assert loader.ready_one_texture() is True
+    assert synced == [(256, 256)]
+    assert submitted == [(1024, 1024), (2048, 2048)]
+
+
+def test_multi_item_upload_queue_fills_drains_and_cancels_urgent(loader, mocker):
+    """Worker queue fills up to 4 in-flight, drains completed items together, and cancels unstarted demand loads."""
+    from concurrent.futures import Future
+
+    mocker.patch.object(renpy, "linux", True)
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 0)
+    mocker.patch.object(renpy.display.im, "notify_upload_progress")
+
+    futures = []
+
+    class _FakeWorker:
+        context_failed = False
+
+        def submit(self, tex):
+            f = Future()
+            futures.append((tex, f))
+            return f
+
+        def has_oversized_pbos(self):
+            return False
+
+    mocker.patch.object(renpy.gl2.gl2texture, "_SurfaceUploadWorker", return_value=_FakeWorker())
+
+    textures = []
+    for i in range(6):
+        tex = Texture((512, 512), loader)
+        tex.from_surface(renpy.display.pgrender.surface((512, 512), True), {"mipmap": False})
+        textures.append(tex)
+
+    assert loader.ready_one_texture() is True
+    assert len(futures) == 4
+    diag = loader.get_diagnostics()
+    assert diag["pending_textures"] == 6
+    assert diag["pending_upload_bytes"] == 6 * 512 * 512 * 4
+
+    # Calling ready_one_texture while none are done does not exceed the 4-item cap.
+    assert loader.ready_one_texture() is False
+    assert len(futures) == 4
+
+    # Demand-loading the 4th queued (unstarted) texture cancels its future instead of blocking behind earlier ones.
+    t_demand, f_demand = futures[3]
+    loader.finish_upload(wait=True, target=t_demand)
+    assert f_demand.cancelled()
+    assert loader.get_diagnostics()["pending_textures"] == 5
+
+    # Complete the first two futures (failed uploads recover back onto the queue and refill the 3 free slots).
+    for _t, f in futures[:2]:
+        f.set_result(False)
+    assert loader.ready_one_texture() is True
+    assert loader.upload_stats["background_uploads"] == 0
+    assert len(futures) == 7
+    assert loader.pending_upload_bytes() == 5 * 512 * 512 * 4
+
+
+@pytest.mark.parametrize(
+    ("expensive", "expected_steps"),
+    [
+        (False, 3),  # 2.5 ms budget during animation (steps at t=0, 1ms, 2ms -> stops at 3ms)
+        (True, 6),   # 6.0 ms budget when idle (steps at t=0..5ms -> stops at 6ms)
+    ],
+)
+def test_chunked_upload_respects_per_frame_time_budget(loader, mocker, expensive, expected_steps):
+    """Cooperative chunked uploads run multiple steps inside ready_one_texture() up to the frame time budget."""
+    from types import SimpleNamespace
+
+    mocker.patch.object(renpy.game, "interface", SimpleNamespace(tasks_expensive=expensive))
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 1024)
+
+    clock = {"now": 0.0}
+    mocker.patch.object(renpy.gl2.gl2texture, "time", SimpleNamespace(perf_counter=lambda: clock["now"]))
+
+    tex = Texture((64, 64), loader)
+    tex.from_surface(renpy.display.pgrender.surface((64, 64), True), {"mipmap": False})
+    steps = []
+
+    def fake_load(partial=False):
+        steps.append(len(steps))
+        tex.uploading = True
+        tex.upload_y += 1
+        clock["now"] += 0.001
+
+    mocker.patch.object(tex, "load", side_effect=fake_load)
+
+    assert loader.ready_one_texture() is True
+    assert len(steps) == expected_steps
+    assert not tex.loaded
+
+
+@pytest.mark.parametrize(
+    ("gles", "major", "minor", "extensions", "expected"),
+    [
+        (True, 2, 0, set(), (False, False)),
+        (True, 3, 0, set(), (True, True)),
+        (True, 3, 2, set(), (True, True)),
+        (False, 2, 1, set(), (False, False)),
+        (False, 3, 2, set(), (False, True)),
+        (False, 4, 2, set(), (True, True)),
+        (False, 2, 1, {"GL_ARB_texture_storage", "GL_ARB_sync"}, (True, True)),
+    ],
+)
+def test_es3_unlocks_texture_storage_and_sync(gles, major, minor, extensions, expected):
+    """OpenGL ES 3.0+ enables glTexStorage2D and fence sync support without gating them off as desktop-only."""
+    assert renpy.gl2.gl2texture._gl_storage_and_sync_support(gles, major, minor, extensions) == expected
+
+
+@pytest.mark.parametrize(
+    ("gles", "major", "minor", "extensions", "expected"),
+    [
+        (False, 2, 1, set(), False),
+        (False, 2, 1, {"GL_ARB_texture_rg"}, True),
+        (False, 3, 0, set(), True),
+        (False, 4, 6, set(), True),
+        (True, 2, 0, set(), False),
+        (True, 2, 0, {"GL_ARB_texture_rg"}, False),
+        (True, 3, 0, set(), True),
+        (True, 3, 2, set(), True),
+    ],
+)
+def test_rg8_support_versions(gles, major, minor, extensions, expected):
+    """RG8 is enabled on Desktop GL 3.0+ (or ARB_texture_rg) and OpenGL ES 3.0+."""
+    from types import SimpleNamespace
+
+    assert renpy.gl2.gl2texture._gl_rg8_support(gles, major, minor, extensions) is expected
+
+    draw = GL2Draw.__new__(GL2Draw)
+    draw.gles = gles
+    draw.gl_extensions = extensions
+    draw.info = {"gpu_driver_version": f"{'OpenGL ES ' if gles else ''}{major}.{minor}"}
+    draw.shader_cache = SimpleNamespace(get=lambda *a: None)
+    loader = TextureLoader(draw)
+    loader.init()
+    assert loader.rg8_textures is expected
+
+
+def test_pack_rg8_and_rg8image_round_trip():
+    """pack_rg8 fuses validation and 2 B/px packing, handles pitched subsurfaces, and rejects non-RG pixels."""
+    RG8Image = renpy.pygame.surface.RG8Image
+    pack_rg8 = renpy.gl2.gl2texture.pack_rg8
+
+    parent = renpy.pygame.Surface((7, 5), renpy.pygame.SRCALPHA, 32)
+    parent.fill((11, 22, 255, 255))
+    sub = parent.subsurface((1, 1, 5, 3))
+    for y in range(3):
+        for x in range(5):
+            sub.set_at((x, y), (x * 40, y * 70, 0, 255))
+
+    packed = pack_rg8(sub)
+    assert isinstance(packed, RG8Image)
+    assert packed.get_size() == (5, 3)
+    assert packed.opaque is True
+    assert len(memoryview(packed)) == 5 * 3 * 2
+    assert packed.__sizeof__() == 5 * 3 * 2
+
+    expected_rg = bytes(v for y in range(3) for x in range(5) for v in (x * 40, y * 70))
+    assert bytes(memoryview(packed)) == expected_rg
+
+    expanded = packed.to_surface()
+    assert expanded.opaque is True
+    assert expanded.get_size() == (5, 3)
+    assert [tuple(expanded.get_at((x, y))) for y in range(3) for x in range(5)] == [
+        (x * 40, y * 70, 0, 255) for y in range(3) for x in range(5)
+    ]
+
+    # Sample-row rejection (first row) and full-scan rejection (interior row with bad blue or alpha).
+    for bx, by, bad in [(0, 0, (1, 2, 1, 255)), (2, 1, (1, 2, 0, 254)), (4, 2, (1, 2, 3, 255))]:
+        bad_surf = sub.copy()
+        bad_surf.set_at((bx, by), bad)
+        assert pack_rg8(bad_surf) is None
+
+
+def test_rg8_texture_pending_bytes_priority_and_worker_routing(loader, mocker):
+    """RG8 textures report 2 B/px staging bytes and route cleanly to the background upload worker."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    RG8Image = renpy.pygame.surface.RG8Image
+    rg8 = RG8Image((512, 512), bytes(512 * 512 * 2))
+    rgba = renpy.display.pgrender.surface((512, 512), True)
+
+    t_rg8 = Texture((512, 512), loader)
+    t_rg8.from_rg8(rg8, {"mipmap": False})
+    assert t_rg8.properties["rg8"] is True
+    assert t_rg8.properties["premultiplied"] is True
+    assert t_rg8._upload_priority()[2] == 512 * 512 * 2
+    assert loader.pending_upload_bytes() == 512 * 512 * 2
+
+    t_rgba = Texture((512, 512), loader)
+    t_rgba.from_surface(rgba, {"mipmap": False})
+    assert t_rgba._upload_priority()[2] == 512 * 512 * 4
+    assert loader.pending_upload_bytes() == 512 * 512 * 6
+
+    mocker.patch.object(renpy, "linux", True)
+    mocker.patch.object(renpy.config, "texture_upload_chunk_size", 0)
+    submitted = []
+    worker = SimpleNamespace(
+        context_failed=False,
+        has_oversized_pbos=lambda: False,
+        submit=lambda tex: (submitted.append(tex), Future())[1],
+    )
+    mocker.patch.object(renpy.gl2.gl2texture, "_SurfaceUploadWorker", return_value=worker)
+
+    assert loader.ready_one_texture() is True
+    assert submitted == [t_rg8, t_rgba]
+    assert loader.pending_upload_bytes() == 512 * 512 * 6
+    assert t_rg8.requeue() is True
+
+
+def test_load_surface_rg8_fallback_when_unsupported_srgb_or_tiled():
+    """RG8Image falls back to an RGBA Surface when GL_RG8 is unavailable, sRGB is requested, or tiling applies."""
+    from types import SimpleNamespace
+
+    RG8Image = renpy.pygame.surface.RG8Image
+    rg8 = RG8Image((16, 16), bytes((12, 34)) * (16 * 16))
+    draw = GL2Draw.__new__(GL2Draw)
+    draw.gles = True
+    draw.gl_extensions = set()
+    draw.info = {"gpu_driver_version": "OpenGL ES 3.2"}
+    draw.shader_cache = SimpleNamespace(get=lambda *a: None)
+    loader = TextureLoader(draw)
+    loader.max_texture_width = 64
+    loader.max_texture_height = 64
+
+    loader.init()
+    tex = loader.load_surface(rg8, {"mipmap": False})
+    assert isinstance(tex, Texture)
+    assert tex.properties["rg8"] is True
+    assert tex._upload_priority()[2] == 16 * 16 * 2
+    assert loader.pending_upload_bytes() == 16 * 16 * 2
+
+    loader.dequeue_textures()
+    draw.info = {"gpu_driver_version": "OpenGL ES 2.0"}
+    loader.init()
+    fallback = loader.load_surface(rg8, {"mipmap": False, "rg8": True})
+    assert isinstance(fallback, Texture)
+    assert fallback.properties.get("rg8", False) is False
+    assert fallback._upload_priority()[2] == 16 * 16 * 4
+    assert loader.pending_upload_bytes() == 16 * 16 * 4
+
+    loader.dequeue_textures()
+    draw.info = {"gpu_driver_version": "OpenGL ES 3.2"}
+    loader.init()
+    srgb_fb = loader.load_surface(rg8, {"mipmap": False, "srgb": True, "premultiplied": True})
+    assert srgb_fb.properties.get("rg8", False) is False
+    assert srgb_fb._upload_priority()[2] == 16 * 16 * 4
+    assert loader.pending_upload_bytes() == 16 * 16 * 4
+
+    loader.max_texture_width = 8
+    tiled = loader.load_surface(rg8, {"mipmap": False})
+    assert isinstance(tiled, renpy.display.render.Render)
+
+
+def test_premultiply_surface_matches_exact_rounding_and_isolates_subsurface():
+    """premultiply_surface matches SDL_PremultiplyAlpha in-place and leaves parent pixels untouched."""
+    premultiply_surface = renpy.gl2.gl2texture.premultiply_surface
+
+    # Exhaustive 256x256 (r, a) grid inside a larger parent surface to test pitch isolation.
+    parent = renpy.pygame.Surface((260, 260), renpy.pygame.SRCALPHA, 32)
+    parent.fill((9, 8, 7, 128))
+    sub = parent.subsurface((2, 2, 256, 256))
+    buf = bytearray(256 * 256 * 4)
+    for a in range(256):
+        for r in range(256):
+            i = (a * 256 + r) * 4
+            buf[i] = r
+            buf[i + 1] = r
+            buf[i + 2] = 255 - r
+            buf[i + 3] = a
+    mv = sub.get_buffer()
+    pitch = sub.get_pitch()
+    for y in range(256):
+        mv[y * pitch : y * pitch + 256 * 4] = buf[y * 1024 : (y + 1) * 1024]
+    mv.release()
+
+    assert premultiply_surface(sub) is True
+
+    # Verify parent border pixels are untouched.
+    assert tuple(parent.get_at((0, 0))) == (9, 8, 7, 128)
+    assert tuple(parent.get_at((259, 259))) == (9, 8, 7, 128)
+
+    # Check premultiplied alpha stays exact at endpoints and within 1 LSB everywhere.
+    mv = sub.get_buffer()
+    max_diff_round = 0
+    max_diff_floor = 0
+    diff_round = 0
+    diff_floor = 0
+    for a in range(256):
+        row = bytes(mv[a * pitch : a * pitch + 256 * 4])
+        for r in range(256):
+            got_r, got_g, got_b, got_a = row[r * 4 : r * 4 + 4]
+            assert got_a == a
+            assert got_r == got_g
+            if a == 0:
+                assert got_r == 0 and got_b == 0
+            elif a == 255:
+                assert got_r == r and got_b == 255 - r
+            er = (r * a + 127) // 255
+            ef = (r * a) // 255
+            if got_r != er:
+                diff_round += 1
+                max_diff_round = max(max_diff_round, abs(got_r - er))
+            if got_r != ef:
+                diff_floor += 1
+                max_diff_floor = max(max_diff_floor, abs(got_r - ef))
+    mv.release()
+    assert diff_round == 0
+    assert max_diff_round == 0
+
+    # Zero-sized surface returns True safely.
+    assert premultiply_surface(renpy.pygame.Surface((0, 0), renpy.pygame.SRCALPHA, 32)) is True
+
+
+def _make_static_mesh3(points=64, triangles=32, tracked=True):
+    from renpy.gl2.gl2mesh import SOLID_LAYOUT
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    mesh = Mesh3(SOLID_LAYOUT, points, triangles)
+    mesh.set_geometry_data([0.0] * (points * 3))
+    mesh.set_triangle_data([0, 1, 2] * triangles)
+    if not tracked:
+        mesh.point_version = 0
+        mesh.triangle_version = 0
+    return mesh
+
+
+def test_mesh3_preupload_eligibility_and_commit_guards():
+    """Static Mesh3 pre-upload validates size, version==1, generation, and never overwrites live buffers."""
+    from renpy.gl2.gl2statecache import GLStateCache
+
+    cache = GLStateCache()
+    gen = 0
+
+    small = _make_static_mesh3(points=16, triangles=8)
+    assert small.can_preupload(gen) is False
+
+    untracked = _make_static_mesh3(points=64, triangles=32, tracked=False)
+    assert untracked.can_preupload(gen) is False
+
+    mesh = _make_static_mesh3(points=64, triangles=32)
+    assert mesh.can_preupload(gen) is True
+
+    # Stale generation rejected.
+    assert mesh.commit_preuploaded_buffers(cache, gen + 1, 10, 768, 0, 0, 11, 384, 64, 32) is False
+    # Changed point count rejected.
+    assert mesh.commit_preuploaded_buffers(cache, gen, 10, 768, 0, 0, 11, 384, 63, 32) is False
+    # Valid commit succeeds and marks mesh no longer needing pre-upload.
+    assert mesh.commit_preuploaded_buffers(cache, gen, 10, 768, 0, 0, 11, 384, 64, 32) is True
+    assert mesh.can_preupload(gen) is False
+    # Refuses to overwrite existing buffers in the same generation.
+    assert mesh.commit_preuploaded_buffers(cache, gen, 20, 768, 0, 0, 21, 384, 64, 32) is False
+
+
+def test_queue_mesh_submits_to_worker_and_drains_cleanly(mocker, monkeypatch):
+    """Queued static meshes route to the upload worker and honor RENPY_GL_PREUPLOAD_MESHES=0."""
+    from concurrent.futures import Future
+
+    from renpy.gl2.gl2statecache import GLStateCache
+
+    draw = GL2Draw.__new__(GL2Draw)
+    draw.gles = False
+    draw.state_cache = GLStateCache()
+    loader = TextureLoader(draw)
+    gen = 0
+
+    mesh = _make_static_mesh3(points=64, triangles=32)
+    mocker.patch.object(renpy, "linux", True)
+    monkeypatch.delenv("RENPY_GL_PREUPLOAD_MESHES", raising=False)
+
+    submitted = []
+
+    class _FakeWorker:
+        context_failed = False
+
+        def submit_mesh(self, job, ldr):
+            f = Future()
+            submitted.append((job, f))
+            return f
+
+        def has_oversized_pbos(self):
+            return False
+
+    mocker.patch.object(renpy.gl2.gl2texture, "_SurfaceUploadWorker", return_value=_FakeWorker())
+
+    assert loader.queue_mesh(mesh) is True
+    assert loader.queue_mesh(mesh) is False  # Deduplicated.
+    assert loader.ready_one_texture() is True
+    assert len(submitted) == 1
+
+    job, fut = submitted[0]
+    job.vbo, job.vbo_size = 101, 64 * 12
+    job.ibo, job.ibo_size = 102, 32 * 12
+    job.points, job.triangles = 64, 32
+    job.ok = True
+    fut.set_result(True)
+
+    assert loader.drain_mesh_uploads() is True
+    assert mesh.can_preupload(gen) is False
+
+    # Disabled via env var.
+    monkeypatch.setenv("RENPY_GL_PREUPLOAD_MESHES", "0")
+    mesh2 = _make_static_mesh3(points=64, triangles=32)
+    assert loader.queue_mesh(mesh2) is False
+
+
+def test_rtt_pool_retention_constant_and_budget():
+    """RTT pool retention is 60 cleanups and keeps room for 4K HDR+depth pairs within the 4-screen budget."""
+    draw = GL2Draw.__new__(GL2Draw)
+    draw.drawable_size = (3840, 2160)
+    loader = TextureLoader(draw)
+
+    assert renpy.gl2.gl2texture.RTT_POOL_FRAMES_RETENTION == 60
+    hdr_4k = rtt_storage_bytes(("hdr", 4224, 2376, 0))
+    depth_4k = rtt_storage_bytes(("depth", 4224, 2376))
+    assert hdr_4k + depth_4k <= loader.rtt_pool_limit()
+    assert hdr_4k + depth_4k == 4224 * 2376 * 12
+
+    # Without a GL context, cleanup preserves pooled entries and records flush_pending on flush=True.
+    loader.rtt_pool[("hdr", 100, 100, 0)] = [(1, 80000, 1)]
+    loader.allocated.add(1)
+    loader.cleanup(expire_pool=True)
+    assert ("hdr", 100, 100, 0) in loader.rtt_pool
+    loader.cleanup(flush=True)
+    assert ("hdr", 100, 100, 0) in loader.rtt_pool
+    loader.new_context()
+    assert loader.rtt_pool == {}

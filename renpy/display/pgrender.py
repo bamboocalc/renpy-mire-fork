@@ -154,7 +154,7 @@ image_signatures = {b"qoif": "qoi", b"RLZ4": "rlz4"}
 image_load_lock = threading.RLock()
 
 
-def load_image(f, filename, size=None, copy=True):
+def load_image(f, filename, size=None, copy=True, *, allow_rg8=False):
     """
     `f`
         A file-like object that can be used to load the image.
@@ -167,6 +167,8 @@ def load_image(f, filename, size=None, copy=True):
     `copy`
         If False, returns the decoded surface without copying it into a
         surface with a border, for images that only become textures.
+    `allow_rg8`
+        If True, a 2-channel RLZ4 image may be returned directly as an RG8Image.
     """
 
     _, _, ext = filename.rpartition(".")
@@ -185,12 +187,12 @@ def load_image(f, filename, size=None, copy=True):
                 ext = image_signatures[header]
                 hint = "image." + ext
         if ext in safe_formats:
-            surf = pygame.image.load(stream, hint, size=size)
+            surf = pygame.image.load(stream, hint, size=size, allow_rg8=allow_rg8)
         else:
             # Non-whitelisted formats may not be able to load in a reentrant
             # fashion.
             with image_load_lock:
-                surf = pygame.image.load(stream, hint, size=size)
+                surf = pygame.image.load(stream, hint, size=size, allow_rg8=allow_rg8)
 
     except Exception as e:
         if stream is not None and not stream.closed:
@@ -204,6 +206,11 @@ def load_image(f, filename, size=None, copy=True):
         ee = Exception(f"Could not load image {filename!r}")
         ee.add_note(note)
         raise ee from e
+
+    if isinstance(surf, pygame.surface.RG8Image):
+        if not copy:
+            return surf
+        surf = surf.to_surface()
 
     if not copy:
         return surf

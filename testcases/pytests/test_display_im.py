@@ -1022,3 +1022,230 @@ def test_pop_preloads_prioritizes_shown_fifo(cache):
     assert not cache.texture_ready(img2)
     assert cache._pop_preloads(5) == [img2, raw2]
     assert cache.preloads == []
+
+
+def test_parallel_preload_backpressure_caps_queued_upload_bytes(cache, draw, mocker):
+    """Parallel preloading pauses submitting new decodes when pending GPU upload bytes reach the cap."""
+    cache.upload_backpressure_bytes = 1024
+    cache.decode_pool_workers = 2
+    pending = {"bytes": 2048}
+    draw.texture_loader = mocker.Mock(pending_upload_bytes=lambda: pending["bytes"])
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(cache, "make_preload_room")
+
+    decoded = []
+    decode_event = threading.Event()
+
+    def fake_preload(image):
+        decoded.append(image)
+        decode_event.set()
+
+    mocker.patch.object(cache, "preload_texture", side_effect=fake_preload)
+
+    images = [im.Null((i, 0, 0, 255)) for i in range(4)]
+    cache.preloads[:] = images
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        worker = threading.Thread(target=cache._preload_thread_pass_parallel, args=(pool,))
+        worker.start()
+
+        # While over the byte cap, no decode should start.
+        assert not decode_event.wait(timeout=0.06)
+        assert decoded == []
+
+        # Releasing upload bytes and notifying wakes the preload thread immediately.
+        pending["bytes"] = 0
+        cache.notify_upload_progress()
+        worker.join(timeout=2.0)
+
+    assert not worker.is_alive()
+    assert set(decoded) == set(images)
+    assert cache.preloads == []
+
+
+def test_preload_backpressure_wakes_on_clear_or_stop(cache, draw, mocker):
+    """Stopping preloading or clearing the queue wakes a backpressured worker without hanging."""
+    cache.upload_backpressure_bytes = 1024
+    cache.decode_pool_workers = 2
+    draw.texture_loader = mocker.Mock(pending_upload_bytes=lambda: 4096)
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(cache, "make_preload_room")
+    mocker.patch.object(cache, "preload_texture")
+
+    cache.preloads[:] = [im.Null((9, 9, 9, 255))]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        worker = threading.Thread(target=cache._preload_thread_pass_parallel, args=(pool,))
+        worker.start()
+        time.sleep(0.04)
+        assert worker.is_alive()
+
+        cache.clear()
+        worker.join(timeout=2.0)
+
+    assert not worker.is_alive()
+
+
+def test_parallel_preload_throttles_inflight_to_workers_and_upload_headroom(cache, draw, mocker):
+    """Parallel preloading caps concurrency at decode_pool_workers and to 1 near the backpressure limit."""
+    mb = 1024 * 1024
+    cache.upload_backpressure_bytes = 256 * mb
+    cache.decode_pool_workers = 3
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(cache, "make_preload_room")
+
+    def run_pass(pending_bytes):
+        draw.texture_loader = mocker.Mock(pending_upload_bytes=lambda: pending_bytes)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        all_started = threading.Event()
+        release = threading.Event()
+        started_count = 0
+        target_peak = 1 if pending_bytes >= 224 * mb else cache.decode_pool_workers
+
+        def fake_preload(_image):
+            nonlocal active, peak, started_count
+            with lock:
+                active += 1
+                started_count += 1
+                peak = max(peak, active)
+                if started_count >= target_peak:
+                    all_started.set()
+            if pending_bytes >= 224 * mb:
+                time.sleep(0.03)
+            else:
+                release.wait(timeout=1.0)
+            with lock:
+                active -= 1
+
+        mocker.patch.object(cache, "preload_texture", side_effect=fake_preload)
+        cache.preloads[:] = [im.Null((i, 0, 0, 255)) for i in range(6)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            worker = threading.Thread(target=cache._preload_thread_pass_parallel, args=(pool,))
+            worker.start()
+            all_started.wait(timeout=2.0)
+            time.sleep(0.04)
+            release.set()
+            worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        return peak
+
+    assert run_pass(240 * mb) == 1
+    assert run_pass(0) == 3
+
+
+def _make_rlz4_bytes(w, h, channels, payload):
+    magic = b"RLZ4" + struct.pack("<IIB", w, h, channels) + bytes(3)
+    if len(payload) < 15:
+        block = bytes([len(payload) << 4]) + payload
+    else:
+        extra = len(payload) - 15
+        block = bytes([0xF0]) + bytes([255] * (extra // 255) + [extra % 255]) + payload
+    return magic + block
+
+
+@pytest.mark.parametrize("cache_surfaces", [False, True])
+@pytest.mark.parametrize("use_swdraw", [False, True])
+@pytest.mark.parametrize("texture", [False, True])
+def test_2d_image_skips_border_copy_only_for_direct_gpu_textures(mocker, cache, draw, cache_surfaces, use_swdraw, texture):
+    """Image/Data skip the 2px bordered copy iff loading directly for a non-SWDraw GPU texture."""
+    mocker.patch.object(renpy.config, "cache_surfaces", cache_surfaces)
+    mocker.patch.object(renpy.config, "optimize_texture_bounds", True)
+    mocker.patch.object(renpy.config, "expand_texture_bounds", 1)
+    if use_swdraw:
+        swdraw = mocker.Mock(spec=renpy.display.swdraw.SWDraw)
+        swdraw.load_texture.side_effect = lambda surface, **kwargs: surface
+        mocker.patch.object(renpy.display, "draw", swdraw)
+        active_draw = swdraw
+    else:
+        active_draw = draw
+
+    src = renpy.pygame.Surface((6, 5), renpy.pygame.SRCALPHA, 32)
+    src.fill((0, 0, 0, 0))
+    src.fill((40, 80, 120, 255), (2, 1, 2, 2))
+    buf = io.BytesIO()
+    renpy.pygame.image.save(src, buf, "sprite.png")
+    data_im = im.Data(buf.getvalue(), "sprite.png")
+
+    result = cache.get(data_im, texture=texture)
+    expect_unbordered = texture and not cache_surfaces and not use_swdraw
+
+    if texture:
+        tex_arg = active_draw.load_texture.call_args.args[0]
+        assert tex_arg.get_size() == (4, 4)
+        assert (tex_arg.get_parent().get_parent() is None) if expect_unbordered else (tex_arg.get_parent().get_parent() is not None)
+    else:
+        assert result.get_size() == (6, 5)
+        assert result.get_parent() is not None
+
+
+def test_raw_texture_rlz4_channels2_direct_rg8_and_fallbacks(mocker, cache, draw):
+    """UnoptimizedTexture streams channels=2 RLZ4 as RG8Image on GL 3.0+ / ES 3.0+ and falls back otherwise."""
+    RG8Image = renpy.pygame.surface.RG8Image
+    rg = bytes((10, 20, 30, 40, 50, 60, 70, 80))
+    rlz = _make_rlz4_bytes(2, 2, 2, rg)
+    base = im.Data(rlz, "normal.rlz4")
+
+    # GLES 3.2 without ARB string enables RG8.
+    draw.gles = True
+    draw.gl_extensions = set()
+    draw.info = {"gpu_driver_version": "OpenGL ES 3.2"}
+    mocker.patch.object(renpy.config, "cache_surfaces", False)
+    raw = im.UnoptimizedTexture(base, premultiply=False)
+    cache.get(raw, texture=True)
+    tex_arg = draw.load_texture.call_args.args[0]
+    assert isinstance(tex_arg, RG8Image)
+    assert bytes(memoryview(tex_arg)) == rg
+    assert draw.load_texture.call_args.kwargs["properties"]["rg8"] is True
+    assert cache.cache[raw].rg8_image is None
+
+    # GLES 2.0 falls back to RGBA Surface.
+    cache.clear()
+    draw.reset_mock()
+    draw.info = {"gpu_driver_version": "OpenGL ES 2.0"}
+    cache.get(raw, texture=True)
+    tex_arg = draw.load_texture.call_args.args[0]
+    assert isinstance(tex_arg, renpy.pygame.Surface)
+    assert draw.load_texture.call_args.kwargs["properties"].get("rg8", False) is False
+    assert tuple(tex_arg.get_at((0, 0))) == (10, 20, 0, 255)
+
+
+def test_decode_thread_premultiplies_only_direct_linear_non_opaque_gl2_textures(mocker, cache):
+    """Non-opaque linear GL2 textures premultiply on decode when cache_surfaces=False, else defer."""
+    gl_draw = mocker.Mock(spec=renpy.gl2.gl2draw.GL2Draw)
+    gl_draw.load_texture.side_effect = lambda surface, **kwargs: surface
+    gl_draw.gles = False
+    gl_draw.gl_extensions = set()
+    gl_draw.info = {"gpu_driver_version": "4.6"}
+    mocker.patch.object(renpy.display, "draw", gl_draw)
+
+    src = renpy.pygame.Surface((2, 2), renpy.pygame.SRCALPHA, 32)
+    src.fill((200, 100, 50, 128))
+    buf = io.BytesIO()
+    renpy.pygame.image.save(src, buf, "alpha.png")
+    img = im.Data(buf.getvalue(), "alpha.png")
+
+    mocker.patch.object(renpy.config, "cache_surfaces", False)
+    cache.get(img, texture=True)
+    assert gl_draw.load_texture.call_args.kwargs["properties"].get("premultiplied", False) is True
+    uploaded = gl_draw.load_texture.call_args.args[0]
+    r, g, b, a = uploaded.get_at((0, 0))
+    assert a == 128 and r < 200 and g < 100 and b < 50
+
+    # cache_surfaces=True must NOT premultiply the cached surface.
+    cache.clear()
+    gl_draw.reset_mock()
+    mocker.patch.object(renpy.config, "cache_surfaces", True)
+    cache.get(img, texture=True)
+    assert gl_draw.load_texture.call_args.kwargs["properties"].get("premultiplied", False) is False
+    assert tuple(gl_draw.load_texture.call_args.args[0].get_at((0, 0))) == (200, 100, 50, 128)
+
+    # sRGB must NOT premultiply.
+    cache.clear()
+    gl_draw.reset_mock()
+    mocker.patch.object(renpy.config, "cache_surfaces", False)
+    srgb_img = im.Data(buf.getvalue(), "alpha.png", premultiply=False, srgb=True)
+    cache.get(srgb_img, texture=True)
+    assert gl_draw.load_texture.call_args.kwargs["properties"]["premultiplied"] is True
+    assert tuple(gl_draw.load_texture.call_args.args[0].get_at((0, 0))) == (200, 100, 50, 128)

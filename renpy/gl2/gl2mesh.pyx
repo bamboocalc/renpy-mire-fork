@@ -205,6 +205,164 @@ cdef class Mesh:
         self.draw_seen = True
         self.draw_frame = cache.buffer_frame
 
+    cpdef bint can_preupload(Mesh self, unsigned long long generation):
+        """Returns True if this static mesh is eligible for VBO/IBO pre-upload in `generation`."""
+        if self.points < 64 or self.triangles <= 0:
+            return False
+        if self.point_version != 1 or self.triangle_version != 1:
+            return False
+        if self.point_data == NULL or self.triangle == NULL:
+            return False
+        if self.layout.stride:
+            if self.attribute_version != 1 or self.attribute == NULL:
+                return False
+
+        if not self.buffers[SCRATCH_POSITION].name or self.buffers[SCRATCH_POSITION].generation != generation:
+            return True
+        if self.layout.stride and (
+            not self.buffers[SCRATCH_ATTRIBUTE].name or self.buffers[SCRATCH_ATTRIBUTE].generation != generation
+        ):
+            return True
+        if not self.buffers[SCRATCH_INDEX].name or self.buffers[SCRATCH_INDEX].generation != generation:
+            return True
+        return False
+
+    cpdef tuple upload_static_buffers_worker(Mesh self):
+        """Uploads static VBO/ABO/IBO on the shared upload context without mutating Mesh state."""
+        cdef GLuint vbo = 0
+        cdef GLuint abo = 0
+        cdef GLuint ibo = 0
+        cdef int points = self.points
+        cdef int triangles = self.triangles
+        cdef int point_size = self.point_size
+        cdef int stride = self.layout.stride
+        cdef GLsizeiptr vbo_size = <GLsizeiptr> points * point_size * sizeof(float)
+        cdef GLsizeiptr abo_size = <GLsizeiptr> points * stride * sizeof(float) if stride else 0
+        cdef GLsizeiptr ibo_size = <GLsizeiptr> 3 * triangles * sizeof(unsigned int)
+        cdef const void *point_ptr = self.point_data
+        cdef const void *attr_ptr = self.attribute
+        cdef const void *tri_ptr = self.triangle
+        cdef bint ok = False
+
+        if points < 64 or triangles <= 0 or point_ptr == NULL or tri_ptr == NULL:
+            return None
+        if self.point_version != 1 or self.triangle_version != 1:
+            return None
+        if stride and (self.attribute_version != 1 or attr_ptr == NULL):
+            return None
+
+        with nogil:
+            glGenBuffers(1, &vbo)
+            if vbo:
+                glBindBuffer(GL_ARRAY_BUFFER, vbo)
+                glBufferData(GL_ARRAY_BUFFER, vbo_size, point_ptr, GL_STATIC_DRAW)
+
+                if stride:
+                    glGenBuffers(1, &abo)
+                    if abo:
+                        glBindBuffer(GL_ARRAY_BUFFER, abo)
+                        glBufferData(GL_ARRAY_BUFFER, abo_size, attr_ptr, GL_STATIC_DRAW)
+
+                glGenBuffers(1, &ibo)
+                if ibo:
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo)
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, ibo_size, tri_ptr, GL_STATIC_DRAW)
+
+                glBindBuffer(GL_ARRAY_BUFFER, 0)
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+
+                ok = bool(vbo and ibo and (not stride or abo))
+
+                if not ok:
+                    if vbo:
+                        glDeleteBuffers(1, &vbo)
+                        vbo = 0
+                    if abo:
+                        glDeleteBuffers(1, &abo)
+                        abo = 0
+                    if ibo:
+                        glDeleteBuffers(1, &ibo)
+                        ibo = 0
+
+        if not ok:
+            return None
+
+        return (vbo, vbo_size, abo, abo_size, ibo, ibo_size, points, triangles)
+
+    cpdef bint commit_preuploaded_buffers(
+        Mesh self,
+        GLStateCache cache,
+        unsigned long long generation,
+        GLuint vbo,
+        GLsizeiptr vbo_size,
+        GLuint abo,
+        GLsizeiptr abo_size,
+        GLuint ibo,
+        GLsizeiptr ibo_size,
+        int points,
+        int triangles,
+    ):
+        """Main-thread commit of worker-uploaded static VBO/ABO/IBO into this Mesh."""
+        if generation != cache.buffer_generation:
+            return False
+        if not vbo or not ibo:
+            return False
+        if self.points != points or self.triangles != triangles:
+            return False
+        if self.point_version != 1 or self.triangle_version != 1:
+            return False
+        if self.layout.stride:
+            if not abo or self.attribute_version != 1:
+                return False
+
+        # Never overwrite buffers already created for the current generation.
+        if self.buffers[SCRATCH_POSITION].name and self.buffers[SCRATCH_POSITION].generation == generation:
+            return False
+        if self.layout.stride and (
+            self.buffers[SCRATCH_ATTRIBUTE].name and self.buffers[SCRATCH_ATTRIBUTE].generation == generation
+        ):
+            return False
+        if self.buffers[SCRATCH_INDEX].name and self.buffers[SCRATCH_INDEX].generation == generation:
+            return False
+
+        self.buffers[SCRATCH_POSITION].name = vbo
+        self.buffers[SCRATCH_POSITION].generation = generation
+        self.buffers[SCRATCH_POSITION].version = 1
+        self.buffers[SCRATCH_POSITION].size = vbo_size
+
+        if self.layout.stride:
+            self.buffers[SCRATCH_ATTRIBUTE].name = abo
+            self.buffers[SCRATCH_ATTRIBUTE].generation = generation
+            self.buffers[SCRATCH_ATTRIBUTE].version = 1
+            self.buffers[SCRATCH_ATTRIBUTE].size = abo_size
+
+        self.buffers[SCRATCH_INDEX].name = ibo
+        self.buffers[SCRATCH_INDEX].generation = generation
+        self.buffers[SCRATCH_INDEX].version = 1
+        self.buffers[SCRATCH_INDEX].size = ibo_size
+
+        return True
+
+    cpdef bint preupload_buffers(Mesh self, GLStateCache cache):
+        """Main-thread cooperative fallback for static mesh VBO/ABO/IBO pre-upload."""
+        if not self.can_preupload(cache.buffer_generation):
+            return False
+
+        upload_stream(cache, &self.buffers[SCRATCH_POSITION], True,
+            self.point_version, SCRATCH_POSITION, GL_ARRAY_BUFFER,
+            self.points * self.point_size * sizeof(float), self.point_data)
+
+        if self.layout.stride:
+            upload_stream(cache, &self.buffers[SCRATCH_ATTRIBUTE], True,
+                self.attribute_version, SCRATCH_ATTRIBUTE, GL_ARRAY_BUFFER,
+                self.points * self.layout.stride * sizeof(float), self.attribute)
+
+        upload_stream(cache, &self.buffers[SCRATCH_INDEX], True,
+            self.triangle_version, SCRATCH_INDEX, GL_ELEMENT_ARRAY_BUFFER,
+            3 * self.triangles * sizeof(unsigned int), self.triangle)
+
+        return True
+
     cdef Mesh get_cropped_mesh(Mesh self, Polygon p):
         if not self.point_version or not self.triangle_version or (self.layout.stride and not self.attribute_version):
             self._crop_key = None

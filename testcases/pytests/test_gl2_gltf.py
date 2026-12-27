@@ -754,3 +754,98 @@ def test_empty_light_and_shadow_uniforms_fast_path():
     assert len(su["u_gltf_shadow_data"]) == gltf.MAX_LIGHTS
     assert len(su["u_gltf_cascade_matrices"]) == gltf.MAX_LIGHTS * 3
     assert su["u_gltf_cascade_splits"] == (50000.0,) * 4
+
+
+def test_opaque_shadow_casters_route_to_depth_only_shaders():
+    """Opaque non-transmissive casters use shadow_opaque (or shadow_opaque_radial for point lights); masked/transmissive keep shadow."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    def make_record(alphamode=0.0, transmission=0.0):
+        src = Render(0, 0)
+        src.mesh = mesh = Mesh3.rectangle(-1, -1, 1, 1)
+        mesh.bounds = (-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+        mesh.point_version = mesh.attribute_version = mesh.triangle_version = 1
+        uniforms = {
+            "u_material_base_color_uv0": (1.0, 0.0, 0.0),
+            "u_material_gltf_alphamode": alphamode,
+            "u_material_transmission_factor": transmission,
+        }
+        return (src, Matrix.identity(), Matrix.identity(), Matrix.identity(), uniforms, {})
+
+    dir_light = (gltf.GLTFLight("directional", direction=(0, -1, 0)), (0, 0, 0), (0, -1, 0))
+    pt_light = (gltf.GLTFLight("point", position=(0, 5, 0), range=20), (0, 5, 0), (0, -1, 0))
+
+    opaque_dir, _ = gltf.shadow_uniforms([make_record(0.0, 0.0)], [dir_light], 128, 0.001, 1.0, True, True)
+    assert opaque_dir.children[0][0].shaders == ("renpy.gltf.shadow_opaque",)
+
+    opaque_pt, _ = gltf.shadow_uniforms([make_record(0.0, 0.0)], [pt_light], 128, 0.001, 1.0, True, True)
+    assert opaque_pt.children[0][0].shaders == ("renpy.gltf.shadow_opaque_radial",)
+
+    masked_dir, _ = gltf.shadow_uniforms([make_record(1.0, 0.0)], [dir_light], 128, 0.001, 1.0, True, True)
+    assert masked_dir.children[0][0].shaders == ("renpy.gltf.shadow",)
+
+    trans_dir, _ = gltf.shadow_uniforms([make_record(0.0, 0.8)], [dir_light], 128, 0.001, 1.0, True, True)
+    assert trans_dir.children[0][0].shaders == ("renpy.gltf.shadow",)
+
+    # With transmission disabled globally, transmissive material still casts as opaque.
+    trans_off, _ = gltf.shadow_uniforms([make_record(0.0, 0.8)], [dir_light], 128, 0.001, 1.0, True, False)
+    assert trans_off.children[0][0].shaders == ("renpy.gltf.shadow_opaque",)
+
+
+def test_pbr_shader_declares_present_defaults_and_flat_eye():
+    """PBR and unlit shaders declare default_u_material_*_present=1.0 and flat v__eye for lossless uniform guards."""
+    from pathlib import Path
+
+    source = (Path(renpy.__file__).parent / "common" / "_shaders.rpym").read_text(encoding="utf-8")
+    assert "flat out vec4 v__eye;" in source
+    assert "default_u_material_base_color_present=1.0" in source
+    assert "default_u_material_metalness_present=1.0" in source
+    assert "default_u_material_lightmap_present=1.0" in source
+    assert "default_u_material_emissive_present=1.0" in source
+    assert "default_u_material_specular_present=1.0" in source
+    assert "default_u_material_clearcoat_present=1.0" in source
+    assert "default_u_material_sheen_color_present=1.0" in source
+    assert 'renpy.register_shader("renpy.gltf.shadow_opaque"' in source
+    assert 'renpy.register_shader("renpy.gltf.shadow_opaque_radial"' in source
+
+
+def test_shadow_signature_cached_hits_and_invalidates(mocker):
+    """Static settled casters reuse cached shadow signatures across unchanged frames and invalidate on changes."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    cache = gltf.ShadowCache(1024 * 1024)
+    src = Render(0, 0)
+    src.mesh = mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    mesh.point_version = mesh.attribute_version = mesh.triangle_version = 1
+    uniforms = {"u_material_gltf_alphamode": 0.0}
+    props = {}
+    class _Owner:
+        pass
+
+    owner = _Owner()
+    assimp._settled_casters[id(src)] = (gltf.weakref.ref(owner), gltf.weakref.ref(mesh), uniforms, props)
+    try:
+        spy = mocker.spy(gltf, "shadow_signature")
+        rec = (src, Matrix.identity(), Matrix.identity(), Matrix.identity(), uniforms, props)
+        sig1 = gltf._shadow_signature_cached(rec, False, cache)
+        sig2 = gltf._shadow_signature_cached(rec, False, cache)
+        assert sig1 == sig2
+        assert spy.call_count == 1
+
+        # Mesh version bump invalidates.
+        mesh.point_version = 2
+        sig3 = gltf._shadow_signature_cached(rec, False, cache)
+        assert sig3 != sig1
+        assert spy.call_count == 2
+
+        # Ancestor overriding a shadow-relevant uniform bypasses cache.
+        rec_override = (src, Matrix.identity(), Matrix.identity(), Matrix.identity(),
+            {"u_material_gltf_alphamode": 1.0}, props)
+        gltf._shadow_signature_cached(rec_override, False, cache)
+        assert spy.call_count == 3
+
+        # Clearing cache drops caster_signatures.
+        cache.clear()
+        assert not cache.caster_signatures
+    finally:
+        assimp._settled_casters.pop(id(src), None)

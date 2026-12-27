@@ -70,15 +70,30 @@ class CacheEntry:
         # The bytes of GPU-ready pixel/block data, or None for a surface.
         self.compressed_size: int | None = getattr(surf, "compressed_size", None)
         draw = renpy.display.draw
-        self.rg8 = (
+        self.rg8_image: Any | None = None
+        if isinstance(surf, renpy.pygame.surface.RG8Image):
+            if (
+                isinstance(what, UnoptimizedTexture)
+                and not what.srgb
+                and bounds == (0, 0, self.width, self.height)
+                and renpy.gl2.gl2texture.supports_rg8(draw)
+            ):
+                self.rg8_image = surf
+                self.rg8 = True
+            else:
+                self.rg8 = False
+        elif (
             isinstance(what, UnoptimizedTexture)
             and not what.srgb
             and isinstance(surf, renpy.pygame.Surface)
             and surf.opaque
-            and not getattr(draw, "gles", True)
-            and "GL_ARB_texture_rg" in getattr(draw, "gl_extensions", ())
-            and renpy.gl2.gl2texture.fits_rg8(surf)
-        )
+            and bounds == (0, 0, self.width, self.height)
+            and renpy.gl2.gl2texture.supports_rg8(draw)
+        ):
+            self.rg8_image = renpy.gl2.gl2texture.pack_rg8(surf)
+            self.rg8 = self.rg8_image is not None
+        else:
+            self.rg8 = False
         if isinstance(surf, HDRImage):
             mipmap = what.mipmap
             if mipmap is None:
@@ -106,6 +121,9 @@ class CacheEntry:
 
 # This is the singleton image cache.
 class Cache:
+    # Cap decoded surface bytes waiting on GPU upload so fast decoders don't exhaust unified RAM.
+    upload_backpressure_bytes = 256 * 1024 * 1024
+
     def __init__(self):
         # The current arbitrary time. (Increments by one for each
         # interaction.)
@@ -135,6 +153,9 @@ class Cache:
         self.preload_lock = threading.Condition()
         self.preload_generation = 0
         self.preload_completed = 0
+
+        # Signaled when GPU uploads drain, shutdown starts, or the cache clears/ticks.
+        self.upload_condition = threading.Condition()
 
         # Is the preload_thread alive?
         self.keep_preloading = True
@@ -253,6 +274,7 @@ class Cache:
             with self.preload_lock:
                 self.keep_preloading = False
                 self.preload_lock.notify()
+            self.notify_upload_progress()
 
             self.preload_thread.join()
 
@@ -283,6 +305,7 @@ class Cache:
 
             self.added.clear()
             self.preload_dropped.clear()
+        self.notify_upload_progress()
 
     def clear_variable_size(self):
         """
@@ -314,6 +337,7 @@ class Cache:
             self.added.clear()
             self.preload_dropped.clear()
             self.shown.clear()
+        self.notify_upload_progress()
 
         if renpy.config.debug_image_cache:
             renpy.display.ic_log.write("----")
@@ -588,13 +612,44 @@ class Cache:
 
         # Otherwise, we load the image ourselves.
         clear_gen = self.clear_generation
+        loaded_here = False
+        direct_texture = (
+            texture
+            and not renpy.config.cache_surfaces
+            and not isinstance(renpy.display.draw, renpy.display.swdraw.SWDraw)
+        )
         if ce is None:
+            loaded_here = True
             started = time.perf_counter() if renpy.config.debug_image_cache else 0.0
-            if not predict:
-                with renpy.game.ExceptionInfo(f"While loading {image!r}:"):
-                    surf = image.load()
+            if direct_texture and "load" not in image.__dict__:
+                if type(image).load in (Image.load, Data.load):
+                    if not predict:
+                        with renpy.game.ExceptionInfo(f"While loading {image!r}:"):
+                            surf = image.load(copy=False)
+                    else:
+                        surf = image.load(copy=False)
+                elif (
+                    type(image).load is UnoptimizedTexture.load
+                    and not image.srgb
+                    and renpy.gl2.gl2texture.supports_rg8(renpy.display.draw)
+                ):
+                    if not predict:
+                        with renpy.game.ExceptionInfo(f"While loading {image!r}:"):
+                            surf = image.load(allow_rg8=True)
+                    else:
+                        surf = image.load(allow_rg8=True)
+                else:
+                    if not predict:
+                        with renpy.game.ExceptionInfo(f"While loading {image!r}:"):
+                            surf = image.load()
+                    else:
+                        surf = image.load()
             else:
-                surf = image.load()
+                if not predict:
+                    with renpy.game.ExceptionInfo(f"While loading {image!r}:"):
+                        surf = image.load()
+                else:
+                    surf = image.load()
 
             if started:
                 self.diagnostics["decodes"] += 1
@@ -602,7 +657,7 @@ class Cache:
 
             w, h = size = surf.get_size()
 
-            if optimize_bounds:
+            if optimize_bounds and isinstance(surf, renpy.pygame.Surface):
                 bounds = tuple(surf.get_bounding_rect())
                 bounds = expand_bounds(bounds, size, renpy.config.expand_texture_bounds)
 
@@ -645,11 +700,15 @@ class Cache:
         # Load the texture.
         if texture:
             if ce.texture is None:
-                texsurf = ce.surf
-
-                if ce.bounds != (0, 0, ce.width, ce.height):
-                    texsurf = ce.surf.subsurface(ce.bounds)
-                    renpy.display.render.mutated_surface(texsurf)
+                if ce.rg8_image is not None:
+                    texsurf = ce.rg8_image
+                else:
+                    texsurf = ce.surf
+                    if isinstance(texsurf, renpy.pygame.surface.RG8Image):
+                        texsurf = texsurf.to_surface()
+                    if ce.bounds != (0, 0, ce.width, ce.height):
+                        texsurf = texsurf.subsurface(ce.bounds)
+                        renpy.display.render.mutated_surface(texsurf)
 
                 properties = {}
 
@@ -664,7 +723,20 @@ class Cache:
                 if image.mipmap is not None:
                     properties["mipmap"] = image.mipmap
 
+                if (
+                    loaded_here
+                    and not renpy.config.cache_surfaces
+                    and image.premultiply
+                    and not image.srgb
+                    and isinstance(texsurf, renpy.pygame.Surface)
+                    and not texsurf.opaque
+                    and isinstance(renpy.display.draw, renpy.gl2.gl2draw.GL2Draw)
+                    and renpy.gl2.gl2texture.premultiply_surface(texsurf)
+                ):
+                    properties["premultiplied"] = True
+
                 ce.texture = renpy.display.draw.load_texture(texsurf, properties=properties)
+                ce.rg8_image = None
 
                 if predict and self.clear_generation != clear_gen:
                     self.kill(ce)
@@ -685,7 +757,7 @@ class Cache:
             else:
                 rv = None
         else:
-            rv = ce.surf
+            rv = ce.surf.to_surface() if isinstance(ce.surf, renpy.pygame.surface.RG8Image) else ce.surf
 
         if not renpy.config.cache_surfaces:
             if ce.surf is not None:
@@ -985,12 +1057,44 @@ class Cache:
         del self.preloads[:count]
         return batch
 
+    def notify_upload_progress(self):
+        with self.upload_condition:
+            self.upload_condition.notify_all()
+
+    def _pending_upload_bytes(self) -> int:
+        loader = getattr(renpy.display.draw, "texture_loader", None)
+        fn = getattr(loader, "pending_upload_bytes", None)
+        if callable(fn):
+            val = fn()
+            if isinstance(val, int):
+                return val
+        return 0
+
+    def _wait_for_upload_room(self) -> bool:
+        if (renpy.emscripten or threading.current_thread() is threading.main_thread()
+                or self.upload_backpressure_bytes <= 0):
+            return True
+
+        while self.keep_preloading and self._pending_upload_bytes() >= self.upload_backpressure_bytes:
+            with self.lock:
+                if not self.preloads:
+                    return False
+            wake_texture_upload()
+            with self.upload_condition:
+                if self.keep_preloading and self._pending_upload_bytes() >= self.upload_backpressure_bytes:
+                    self.upload_condition.wait(timeout=0.02)
+
+        return self.keep_preloading
+
     def _preload_thread_pass_serial(self):
         """
         Serial preloading - processes images one at a time. If `deadline` is
         given, stops once time.perf_counter() passes it, leaving the rest of
         the queue for a later pass.
         """
+
+        if not self._wait_for_upload_room():
+            return
 
         self.make_preload_room()
 
@@ -1017,16 +1121,27 @@ class Cache:
             batch = None
             with self.lock:
                 has_work = bool(self.preloads)
-                slots = self.decode_pool_workers * 2 - len(futures)
+                slots = self.decode_pool_workers - len(futures)
 
             if not has_work and not futures:
                 break
 
             if has_work and slots > 0:
-                self.make_preload_room()
+                limit = 0 if renpy.emscripten else self.upload_backpressure_bytes
+                pending = self._pending_upload_bytes() if limit > 0 else 0
+                if limit > 0 and pending >= limit:
+                    if not futures:
+                        self._wait_for_upload_room()
+                        continue
+                else:
+                    if limit > 0:
+                        budget_inflight = max(1, (limit - pending + 32 * 1024 * 1024 - 1) // (32 * 1024 * 1024))
+                        slots = min(slots, budget_inflight - len(futures))
+                    if slots > 0:
+                        self.make_preload_room()
 
-                with self.lock:
-                    batch = self._pop_preloads(slots)
+                        with self.lock:
+                            batch = self._pop_preloads(slots)
 
             if batch:
                 for image in batch:
@@ -1081,6 +1196,11 @@ def wake_texture_upload():
         renpy.pygame.event.post(interface.redraw_event)
     except Exception:
         pass
+
+
+def notify_upload_progress():
+    """Wakes preload threads waiting on decode-to-upload backpressure."""
+    cache.notify_upload_progress()
 
 
 # The cache object.
@@ -1343,7 +1463,7 @@ class Image(ImageBase):
         else:
             return oversample
 
-    def load(self, unscaled=False, copy=True):
+    def load(self, unscaled=False, copy=True, *, allow_rg8=False):
         # Unscaled is no longer used. A copy of False skips the bordered copy, for images used only as textures.
 
         cache.add_load_log(self.filename)
@@ -1361,9 +1481,11 @@ class Image(ImageBase):
                 force_size = e.size
 
             with filelike as f:
-                surf = renpy.display.pgrender.load_image(f, filename, copy=copy)
+                surf = renpy.display.pgrender.load_image(f, filename, copy=copy, allow_rg8=allow_rg8 and not self.is_svg)
 
             if force_size is not None:
+                if isinstance(surf, renpy.pygame.surface.RG8Image):
+                    surf = surf.to_surface()
                 # avoid size-related exceptions (e.g. Crop on a smaller placeholder)
                 surf = renpy.display.pgrender.transform_scale(surf, force_size)
 
@@ -1381,7 +1503,7 @@ class Image(ImageBase):
                     filelike = renpy.loader.load(self.filename, directory="images")
 
                     with filelike as f:
-                        surf = renpy.display.pgrender.load_image(filelike, filename, size=(width, height))
+                        surf = renpy.display.pgrender.load_image(filelike, filename, size=(width, height), copy=copy)
 
             return surf
 
@@ -1439,9 +1561,9 @@ class Data(ImageBase):
     def _repr_info(self):
         return repr(self.filename)
 
-    def load(self, *, copy=True):
+    def load(self, *, copy=True, allow_rg8=False):
         with renpy.pygame.iostream.IOBuffer(self.data, name=self.filename) as stream:
-            return renpy.display.pgrender.load_image(stream, self.filename, copy=copy)
+            return renpy.display.pgrender.load_image(stream, self.filename, copy=copy, allow_rg8=allow_rg8)
 
 
 class ZipFileImage(ImageBase):
@@ -1546,7 +1668,7 @@ class UnoptimizedTexture(ImageBase):
     def get_hash(self):
         return self.image.get_hash()
 
-    def load(self):
+    def load(self, *, allow_rg8=False):
         if isinstance(self.image, Image) and self.image.filename.lower().endswith(".hdr"):
             if self.premultiply or self.srgb:
                 raise ValueError("Radiance HDR textures require premultiply=False and srgb=False.")
@@ -1561,8 +1683,8 @@ class UnoptimizedTexture(ImageBase):
 
         # A RawTexture goes straight to the GPU, which never reads the border of a copied surface.
         # Subclasses that override load predate the copy argument.
-        if type(self.image).load in (Image.load, Data.load):
-            return self.image.load(copy=False)
+        if type(self.image).load in (Image.load, Data.load) and "load" not in self.image.__dict__:
+            return self.image.load(copy=False, allow_rg8=allow_rg8)
 
         return self.image.load()
 

@@ -35,6 +35,7 @@ import threading
 import time
 import weakref
 from libc.math cimport fminf, fmaxf, isfinite, sqrt, fabs
+from libc.stdlib cimport malloc, free
 from libc.string cimport memset, memcpy
 cimport cython
 
@@ -377,18 +378,23 @@ cdef void _collect_scene_descend(
 
     cdef CMatrix reverse = r.reverse
     cdef int kind = r.matrix_kind
-    cdef dict props = properties | local_properties if local_properties else properties
+    cdef dict props = local_properties if (local_properties is not None and not properties) else (properties | local_properties if local_properties else properties)
     if reverse is not None and kind == MATRIX_PROJECTION:
         props = props | {"gltf_camera_projection": True}
 
     cdef dict values = uniforms
     if r.uniforms:
-        values = dict(uniforms)
-        for key, value in r.uniforms.items():
-            if key in values and key in merge_uniforms:
-                values[key] = merge_uniforms[key](values[key], value)
-            else:
-                values[key] = value
+        if not uniforms:
+            values = r.uniforms
+        elif not merge_uniforms or not any(key in merge_uniforms for key in uniforms):
+            values = uniforms | r.uniforms
+        else:
+            values = dict(uniforms)
+            for key, value in r.uniforms.items():
+                if key in values and key in merge_uniforms:
+                    values[key] = merge_uniforms[key](values[key], value)
+                else:
+                    values[key] = value
 
     cdef CMatrix matrix
     if local_properties is not None and (imported or not local_properties.get("gltf_imported_lights", False)):
@@ -404,7 +410,7 @@ cdef void _collect_scene_descend(
         if reverse is None:
             meshes.append((r, model, view, projection, values, props))
         else:
-            m = <CMatrix> (model * reverse)
+            m = reverse if model is identity else <CMatrix> (model * reverse)
             if kind == MATRIX_PROJECTION:
                 meshes.append((r, identity, identity, projection * view * m, values, props))
             elif kind == MATRIX_VIEW:
@@ -439,7 +445,7 @@ cdef void _collect_scene_descend(
                 if reverse is None:
                     cm, cv, cp = model, view, projection
                 else:
-                    m = <CMatrix> (model * reverse)
+                    m = reverse if model is identity else <CMatrix> (model * reverse)
                     if kind == MATRIX_PROJECTION:
                         cm, cv, cp = identity, identity, <CMatrix> (projection * view * m)
                     elif kind == MATRIX_VIEW:
@@ -489,6 +495,11 @@ def _reveal_plane(mesh, world):
     return (ax * inv, ay * inv, az * inv, -lo * inv)
 
 
+def clear_settled_renders():
+    _settled_renders.clear()
+    _settled_casters.clear()
+
+
 def free_memory(recovering=False):
     global cache_generation
     with cache_lock:
@@ -498,11 +509,13 @@ def free_memory(recovering=False):
         else:
             _recovery_sync.clear()
             _async_failed.clear()
+        _pending_shader_parents.clear()
         cache.clear()
         in_flight = list(loading.values())
     for ev in in_flight:
         ev.wait()
     _late_rendered.clear()
+    clear_settled_renders()
 
 
 def get_diagnostics():
@@ -609,6 +622,7 @@ class ModelData:
         self.scene_memory_size = 0
         self.prepared = weakref.WeakKeyDictionary()
         self.deformed = weakref.WeakKeyDictionary()
+        self.deformed_frames = weakref.WeakKeyDictionary()
         self.reveal = weakref.WeakKeyDictionary()
 
     def deformation_bytes(self):
@@ -790,12 +804,40 @@ _async_loading = set()
 _async_failed = weakref.WeakSet()
 _settled_progressive = weakref.WeakSet()
 _recovery_sync = weakref.WeakSet()
+_pending_shader_parents = weakref.WeakKeyDictionary()
+_settled_renders = weakref.WeakKeyDictionary()
+_settled_casters = {}
+_IMMUTABLE_UNIFORM_TYPES = (int, float, bool, str, tuple, type(None))
+
+
+def _enqueue_loaded_model_assets(models, data):
+    """Queue material shader variants and static Mesh3 VBOs once model data is loaded."""
+    shader_combos = []
+    with cache_lock:
+        for model in models:
+            parents = _pending_shader_parents.pop(model, None)
+            if not parents:
+                continue
+            for parent_shaders in parents:
+                shader_combos.extend(model._shader_variant_tuples(data, parent_shaders))
+
+    for combo in shader_combos:
+        renpy.gl2.gl2shadercache.enqueue_predicted_shader(combo)
+
+    texture_loader = getattr(renpy.display.draw, "texture_loader", None)
+    if texture_loader is not None and data.mesh_info:
+        queue_mesh = getattr(texture_loader, "queue_mesh", None)
+        if callable(queue_mesh):
+            for mi in data.mesh_info:
+                if mi.deformation is None and mi.mesh.points >= 64:
+                    queue_mesh(mi.mesh)
 
 
 def _async_load_models(models, key):
     """Import one uncached model key off the main thread and queue every waiter's textures."""
     try:
         data = models[0].load()
+        _enqueue_loaded_model_assets(models, data)
         for model in models:
             for d in model._prepared(data)[3]:
                 renpy.display.im.cache.preload_image(d)
@@ -818,10 +860,15 @@ cdef void _record_rendered(model):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def _deform_geometry(source, weights, matrices):
-    """Morph before linear-blend skinning; publish a fresh immutable mesh for every changed pose."""
+def _deform_geometry(source, weights, matrices, Mesh3 out=None):
+    """Morph before linear-blend skinning; reuse `out` when caller requests an in-place pose update."""
     if len(weights) != source.target_count:
         raise ValueError("Morph weights must match the target count.")
+    cdef bint skin = bool(matrices)
+    cdef int num_bones = len(matrices)
+    # The importer records the largest index; rescanning it per pose costs milliseconds on large skins.
+    if skin and source.max_joint_index >= num_bones:
+        raise ValueError("Vertex joint index exceeds the skin's joint count.")
     cdef const float[::1] positions = source.positions
     cdef const float[::1] attributes = source.attributes
     cdef const float[::1] targets = source.targets
@@ -829,14 +876,13 @@ def _deform_geometry(source, weights, matrices):
     cdef const unsigned int[::1] starts = source.joint_starts
     cdef const unsigned int[::1] joints = source.joint_indices
     cdef const float[::1] influences = source.joint_weights
-    cdef const float[::1] morph = array.array("f", weights)
-    cdef const float[::1] bones = array.array("f", (v for matrix in matrices for v in renpy.gl2.gltf.matrix_values(matrix)))
-    cdef bint skin = bool(matrices)
-    # The importer records the largest index; rescanning it per pose costs milliseconds on large skins.
-    if skin and source.max_joint_index >= len(matrices):
-        raise ValueError("Vertex joint index exceeds the skin's joint count.")
+    cdef double morph_stack[64]
+    cdef double *morph_ptr = morph_stack
+    cdef float bone_stack[128 * 12]
+    cdef float *bones_ptr = bone_stack
     cdef int count = source.count, stride = renpy.gl2.gl2mesh.GLTF_T_LAYOUT.stride
-    cdef int target_count = source.target_count, vertex, target, component, offset, at, bone
+    cdef int tri_count = len(source.triangles) // 3
+    cdef int target_count = source.target_count, vertex, target, component, offset, at, bone, bi
     cdef unsigned int influence
     cdef double values[9]
     cdef double transform[12]
@@ -845,87 +891,157 @@ def _deform_geometry(source, weights, matrices):
     cdef double x, y, z, weight, determinant, length, projection, handedness
     cdef float minx = float("inf"), miny = minx, minz = minx
     cdef float maxx = -minx, maxy = maxx, maxz = maxx
-    cdef Mesh3 mesh = Mesh3(renpy.gl2.gl2mesh.GLTF_T_LAYOUT, count, len(source.triangles) // 3)
-    mesh.points, mesh.triangles = count, len(source.triangles) // 3
-    mesh.set_triangle_data(source.triangles)
-    with nogil:
-        memcpy(mesh.attribute, &attributes[0], count * stride * sizeof(float))
-        for vertex in range(count):
-            for component in range(3):
-                values[component] = positions[vertex * 3 + component]
-                values[component + 3] = attributes[vertex * stride + 2 + component]
-                values[component + 6] = attributes[vertex * stride + 5 + component]
-            for target in range(target_count):
-                weight = morph[target]
-                if weight == 0:
-                    continue
-                offset = (target * count + vertex) * 9
-                for component in range(9):
-                    values[component] += weight * targets[offset + component]
-            determinant = 1.0
-            if skin:
-                for component in range(12):
-                    transform[component] = 0
-                for influence in range(starts[vertex], starts[vertex + 1]):
-                    bone = joints[influence] * 16
-                    weight = influences[influence]
+    cdef CMatrix mat
+    cdef Mesh3 mesh
+    cdef bint reused = False
+    cdef bint use_flat = bool(source.flat_normals)
+
+    try:
+        if target_count > 64:
+            morph_ptr = <double *> malloc(target_count * sizeof(double))
+            if morph_ptr == NULL:
+                raise MemoryError()
+        for target in range(target_count):
+            morph_ptr[target] = <double> weights[target]
+
+        if skin:
+            if num_bones > 128:
+                bones_ptr = <float *> malloc(num_bones * 12 * sizeof(float))
+                if bones_ptr == NULL:
+                    raise MemoryError()
+            for bi in range(num_bones):
+                mat = matrices[bi]
+                at = bi * 12
+                bones_ptr[at + 0] = mat.xdx
+                bones_ptr[at + 1] = mat.xdy
+                bones_ptr[at + 2] = mat.xdz
+                bones_ptr[at + 3] = mat.xdw
+                bones_ptr[at + 4] = mat.ydx
+                bones_ptr[at + 5] = mat.ydy
+                bones_ptr[at + 6] = mat.ydz
+                bones_ptr[at + 7] = mat.ydw
+                bones_ptr[at + 8] = mat.zdx
+                bones_ptr[at + 9] = mat.zdy
+                bones_ptr[at + 10] = mat.zdz
+                bones_ptr[at + 11] = mat.zdw
+
+        if (
+            not use_flat
+            and out is not None
+            and out.allocated_points >= count
+            and out.allocated_triangles >= tri_count
+            and out.layout is renpy.gl2.gl2mesh.GLTF_T_LAYOUT
+            and out.points == count
+            and out.triangles == tri_count
+        ):
+            mesh = out
+            reused = True
+        else:
+            mesh = Mesh3(renpy.gl2.gl2mesh.GLTF_T_LAYOUT, count, tri_count)
+            mesh.points, mesh.triangles = count, tri_count
+            mesh.set_triangle_data(source.triangles)
+
+        with nogil:
+            if not reused:
+                memcpy(mesh.attribute, &attributes[0], count * stride * sizeof(float))
+            for vertex in range(count):
+                for component in range(3):
+                    values[component] = positions[vertex * 3 + component]
+                    values[component + 3] = attributes[vertex * stride + 2 + component]
+                    values[component + 6] = attributes[vertex * stride + 5 + component]
+                for target in range(target_count):
+                    weight = morph_ptr[target]
+                    if weight == 0:
+                        continue
+                    offset = (target * count + vertex) * 9
+                    for component in range(9):
+                        values[component] += weight * targets[offset + component]
+                determinant = 1.0
+                if skin:
                     for component in range(12):
-                        transform[component] += weight * bones[bone + component]
-                x = transform[0] * values[0] + transform[1] * values[1] + transform[2] * values[2] + transform[3]
-                y = transform[4] * values[0] + transform[5] * values[1] + transform[6] * values[2] + transform[7]
-                z = transform[8] * values[0] + transform[9] * values[1] + transform[10] * values[2] + transform[11]
-                normal[0] = transform[5]*transform[10] - transform[6]*transform[9]
-                normal[1] = transform[6]*transform[8] - transform[4]*transform[10]
-                normal[2] = transform[4]*transform[9] - transform[5]*transform[8]
-                determinant = transform[0]*normal[0] + transform[1]*normal[1] + transform[2]*normal[2]
-                normal[0] = normal[0]*values[3] + normal[1]*values[4] + normal[2]*values[5]
-                normal[1] = (transform[2]*transform[9] - transform[1]*transform[10])*values[3] + (transform[0]*transform[10] - transform[2]*transform[8])*values[4] + (transform[1]*transform[8] - transform[0]*transform[9])*values[5]
-                normal[2] = (transform[1]*transform[6] - transform[2]*transform[5])*values[3] + (transform[2]*transform[4] - transform[0]*transform[6])*values[4] + (transform[0]*transform[5] - transform[1]*transform[4])*values[5]
-                if determinant < 0:
+                        transform[component] = 0
+                    for influence in range(starts[vertex], starts[vertex + 1]):
+                        bone = joints[influence] * 12
+                        weight = influences[influence]
+                        for component in range(12):
+                            transform[component] += weight * bones_ptr[bone + component]
+                    x = transform[0] * values[0] + transform[1] * values[1] + transform[2] * values[2] + transform[3]
+                    y = transform[4] * values[0] + transform[5] * values[1] + transform[6] * values[2] + transform[7]
+                    z = transform[8] * values[0] + transform[9] * values[1] + transform[10] * values[2] + transform[11]
+                    normal[0] = transform[5]*transform[10] - transform[6]*transform[9]
+                    normal[1] = transform[6]*transform[8] - transform[4]*transform[10]
+                    normal[2] = transform[4]*transform[9] - transform[5]*transform[8]
+                    determinant = transform[0]*normal[0] + transform[1]*normal[1] + transform[2]*normal[2]
+                    normal[0] = normal[0]*values[3] + normal[1]*values[4] + normal[2]*values[5]
+                    normal[1] = (transform[2]*transform[9] - transform[1]*transform[10])*values[3] + (transform[0]*transform[10] - transform[2]*transform[8])*values[4] + (transform[1]*transform[8] - transform[0]*transform[9])*values[5]
+                    normal[2] = (transform[1]*transform[6] - transform[2]*transform[5])*values[3] + (transform[2]*transform[4] - transform[0]*transform[6])*values[4] + (transform[0]*transform[5] - transform[1]*transform[4])*values[5]
+                    if determinant < 0:
+                        for component in range(3):
+                            normal[component] = -normal[component]
                     for component in range(3):
-                        normal[component] = -normal[component]
+                        at = component * 4
+                        tangent[component] = transform[at]*values[6] + transform[at + 1]*values[7] + transform[at + 2]*values[8]
+                else:
+                    x, y, z = values[0], values[1], values[2]
+                    for component in range(3):
+                        normal[component], tangent[component] = values[component + 3], values[component + 6]
+                if not (isfinite(x) and isfinite(y) and isfinite(z)) or fabs(x) > 3e38 or fabs(y) > 3e38 or fabs(z) > 3e38:
+                    raise ValueError("Deformation produced a non-finite float32 position.")
+                mesh.point[vertex].x, mesh.point[vertex].y, mesh.point[vertex].z = x, y, z
+                minx, miny, minz = fminf(minx, x), fminf(miny, y), fminf(minz, z)
+                maxx, maxy, maxz = fmaxf(maxx, x), fmaxf(maxy, y), fmaxf(maxz, z)
+                length = sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2])
+                if length < 1e-20:
+                    normal[0], normal[1], normal[2], length = 0, 0, 1, 1
                 for component in range(3):
-                    at = component * 4
-                    tangent[component] = transform[at]*values[6] + transform[at + 1]*values[7] + transform[at + 2]*values[8]
-            else:
-                x, y, z = values[0], values[1], values[2]
+                    normal[component] /= length
+                projection = normal[0]*tangent[0] + normal[1]*tangent[1] + normal[2]*tangent[2]
                 for component in range(3):
-                    normal[component], tangent[component] = values[component + 3], values[component + 6]
-            if not (isfinite(x) and isfinite(y) and isfinite(z)) or fabs(x) > 3e38 or fabs(y) > 3e38 or fabs(z) > 3e38:
-                raise ValueError("Deformation produced a non-finite float32 position.")
-            mesh.point[vertex].x, mesh.point[vertex].y, mesh.point[vertex].z = x, y, z
-            minx, miny, minz = fminf(minx, x), fminf(miny, y), fminf(minz, z)
-            maxx, maxy, maxz = fmaxf(maxx, x), fmaxf(maxy, y), fmaxf(maxz, z)
-            length = sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2])
-            if length < 1e-20:
-                normal[0], normal[1], normal[2], length = 0, 0, 1, 1
-            for component in range(3):
-                normal[component] /= length
-            projection = normal[0]*tangent[0] + normal[1]*tangent[1] + normal[2]*tangent[2]
-            for component in range(3):
-                tangent[component] -= projection * normal[component]
-            length = sqrt(tangent[0]*tangent[0] + tangent[1]*tangent[1] + tangent[2]*tangent[2])
-            if length < 1e-20:
-                length = 1
-            for component in range(3):
-                tangent[component] /= length
-                mesh.attribute[vertex * stride + 2 + component] = normal[component]
-                mesh.attribute[vertex * stride + 5 + component] = tangent[component]
-            handedness = signs[vertex] * (-1.0 if determinant < 0 else 1.0)
-            mesh.attribute[vertex * stride + 8] = (normal[1]*tangent[2] - normal[2]*tangent[1]) * handedness
-            mesh.attribute[vertex * stride + 9] = (normal[2]*tangent[0] - normal[0]*tangent[2]) * handedness
-            mesh.attribute[vertex * stride + 10] = (normal[0]*tangent[1] - normal[1]*tangent[0]) * handedness
-    mesh.bounds = (minx, miny, minz, maxx, maxy, maxz)
-    mesh.point_version = mesh.attribute_version = 1
-    if source.flat_normals:
-        return _flat_deform_mesh(mesh)
-    return mesh
+                    tangent[component] -= projection * normal[component]
+                length = sqrt(tangent[0]*tangent[0] + tangent[1]*tangent[1] + tangent[2]*tangent[2])
+                if length < 1e-20:
+                    length = 1
+                for component in range(3):
+                    tangent[component] /= length
+                    mesh.attribute[vertex * stride + 2 + component] = normal[component]
+                    mesh.attribute[vertex * stride + 5 + component] = tangent[component]
+                handedness = signs[vertex] * (-1.0 if determinant < 0 else 1.0)
+                mesh.attribute[vertex * stride + 8] = (normal[1]*tangent[2] - normal[2]*tangent[1]) * handedness
+                mesh.attribute[vertex * stride + 9] = (normal[2]*tangent[0] - normal[0]*tangent[2]) * handedness
+                mesh.attribute[vertex * stride + 10] = (normal[0]*tangent[1] - normal[1]*tangent[0]) * handedness
+        mesh.bounds = (minx, miny, minz, maxx, maxy, maxz)
+        if reused:
+            mesh.point_version = (mesh.point_version + 1) or 2
+            mesh.attribute_version = (mesh.attribute_version + 1) or 2
+        else:
+            mesh.point_version = mesh.attribute_version = 1
+        if use_flat:
+            return _flat_deform_mesh(mesh, out=out)
+        return mesh
+    finally:
+        if morph_ptr != morph_stack:
+            free(morph_ptr)
+        if bones_ptr != bone_stack:
+            free(bones_ptr)
 
 
-cdef Mesh3 _flat_deform_mesh(Mesh3 mesh):
+cdef Mesh3 _flat_deform_mesh(Mesh3 mesh, Mesh3 out=None):
     """Split shared corners and derive each face normal from the posed triangle."""
     cdef int count = mesh.triangles * 3, stride = mesh.layout.stride
-    cdef Mesh3 flat = Mesh3(mesh.layout, count, mesh.triangles)
+    cdef Mesh3 flat
+    cdef bint reused = False
+    if (
+        out is not None
+        and out.allocated_points >= count
+        and out.allocated_triangles >= mesh.triangles
+        and out.layout is mesh.layout
+        and out.points == count
+        and out.triangles == mesh.triangles
+    ):
+        flat = out
+        reused = True
+    else:
+        flat = Mesh3(mesh.layout, count, mesh.triangles)
     cdef int i, j, source
     cdef Point3 a, b, c
     cdef double ux, uy, uz, vx, vy, vz, nx, ny, nz, length
@@ -944,15 +1060,24 @@ cdef Mesh3 _flat_deform_mesh(Mesh3 mesh):
                 nx, ny, nz, length = 0, 0, 1, 1
             for j in range(i, i + 3):
                 source = mesh.triangle[j]
-                flat.triangle[j] = j
+                if not reused:
+                    flat.triangle[j] = j
                 flat.point[j] = mesh.point[source]
-                memcpy(&flat.attribute[j * stride], &mesh.attribute[source * stride], stride * sizeof(float))
+                if reused:
+                    memcpy(&flat.attribute[j * stride + 2], &mesh.attribute[source * stride + 2], 9 * sizeof(float))
+                else:
+                    memcpy(&flat.attribute[j * stride], &mesh.attribute[source * stride], stride * sizeof(float))
                 flat.attribute[j * stride + 2] = nx / length
                 flat.attribute[j * stride + 3] = ny / length
                 flat.attribute[j * stride + 4] = nz / length
 
-    flat.points, flat.triangles, flat.bounds = count, mesh.triangles, mesh.bounds
-    flat.point_version = flat.attribute_version = flat.triangle_version = 1
+    flat.bounds = mesh.bounds
+    if reused:
+        flat.point_version = (flat.point_version + 1) or 2
+        flat.attribute_version = (flat.attribute_version + 1) or 2
+    else:
+        flat.points, flat.triangles = count, mesh.triangles
+        flat.point_version = flat.attribute_version = flat.triangle_version = 1
     return flat
 
 
@@ -1119,6 +1244,7 @@ cdef class Loader:
 
     cdef public object import_data
     cdef public object import_file
+    cdef public object raw_data
 
     cdef public list material_map
     "Document material indices by Assimp material index; Assimp's default maps past the authored materials."
@@ -1145,31 +1271,38 @@ cdef class Loader:
         # A digest verified for a plain model does not establish material or scene parity.
         verified = False
         raw = None
-        if material and not tangents and filename.lower().endswith(".glb"):
-            cfg = renpy.config.gltf_preprocessed_geometry
-            if isinstance(cfg, dict):
-                expected = cfg.get((filename, "scene" if scene else "material"))
-                if isinstance(expected, str):
-                    with renpy.loader.load(filename) as source:
-                        raw = source.read()
-                    verified = hashlib.sha256(raw).hexdigest() == expected
-        self.document = _material_document(filename, raw) if material else { }
-        if scene:
-            model_data.asset = renpy.gl2.gltfscene.Asset(self.document, filename, raw)
-            model_data.scene_memory_size = model_data.asset.memory_size()
-            model_data.memory_size += model_data.scene_memory_size
-            if renpy.config.developer:
-                for warning in model_data.asset.warnings:
-                    renpy.display.log.write("GLTFModel %r: %s", filename, warning)
-        model_data.lights = renpy.gl2.gltf.import_lights(self.document, zoom) if material else ()
-        self.uniforms = set()
+        if material and filename.lower().endswith(".glb"):
+            with renpy.loader.load(filename) as source:
+                raw = source.read()
+            if not tangents:
+                cfg = renpy.config.gltf_preprocessed_geometry
+                if isinstance(cfg, dict):
+                    expected = cfg.get((filename, "scene" if scene else "material"))
+                    if isinstance(expected, str):
+                        verified = hashlib.sha256(raw).hexdigest() == expected
+        self.raw_data = raw
+        try:
+            self.document = _material_document(filename, raw) if material else { }
+            if scene:
+                model_data.asset = renpy.gl2.gltfscene.Asset(self.document, filename, raw)
+                model_data.scene_memory_size = model_data.asset.memory_size()
+                model_data.memory_size += model_data.scene_memory_size
+                if renpy.config.developer:
+                    for warning in model_data.asset.warnings:
+                        renpy.display.log.write("GLTFModel %r: %s", filename, warning)
+            model_data.lights = renpy.gl2.gltf.import_lights(self.document, zoom) if material else ()
+            self.uniforms = set()
 
-        self.textures = { }
-        if material and (model_data.lights or scene) and not self.document.get("meshes"):
-            model_data.filename = filename
-            model_data.mesh_info = [ ]
-            self.document = { }
-            return
+            self.textures = { }
+            if material and (model_data.lights or scene) and not self.document.get("meshes"):
+                model_data.filename = filename
+                model_data.mesh_info = [ ]
+                self.document = { }
+                self.raw_data = None
+                return
+        except Exception:
+            self.raw_data = None
+            raise
 
         self.dirname = filename.rpartition("/")[0]
 
@@ -1234,6 +1367,7 @@ cdef class Loader:
 
         if not self.scene:
             self.document = { }
+            self.raw_data = None
             # shortcut: Assimp's aiGetErrorString() is process-global; switch to C++ Assimp::Importer to isolate errors per thread.
             if error := assimp_get_error():
                 raise Exception("Error loading %s: %s" % (filename, error))
@@ -1275,6 +1409,7 @@ cdef class Loader:
             self.uniforms = set()
             self.document = { }
             self.accessors = None
+            self.raw_data = None
 
             aiReleaseImport(self.scene)
             self.scene = NULL
@@ -1384,7 +1519,7 @@ cdef class Loader:
                 views = self.document.get("bufferViews", [])
                 view = views[renpy.gl2.gltfscene.index(image.get("bufferView"), views, "image bufferView")]
                 if self.accessors is None:
-                    self.accessors = renpy.gl2.gltfscene.Accessors(self.document, self.filename)
+                    self.accessors = renpy.gl2.gltfscene.Accessors(self.document, self.filename, self.raw_data)
                 buffer = self.accessors.buffer(view.get("buffer"))
                 start, length = view.get("byteOffset", 0), view.get("byteLength")
                 if type(start) is not int or type(length) is not int or start < 0 or length <= 0 or start + length > len(buffer):
@@ -2384,11 +2519,90 @@ class GLTFModel(Displayable):
             model_data = self.load()
 
         materials, mesh_textures, root_textures, textures = self._prepared(model_data)
+        im_cache = renpy.display.im.cache
+        tex_loader_gen = getattr(getattr(renpy.display.draw, "texture_loader", None), "generation", 0)
+        static_eligible = (
+            not recovering_sync
+            and (
+                not self.scene
+                or (
+                    self.animation is None
+                    and self.animation_blend is None
+                    and not any(mi.deformation is not None for mi in model_data.mesh_info)
+                )
+            )
+            and all(isinstance(t, (renpy.display.im.UnoptimizedTexture, renpy.display.im.ImageBase)) for t in textures)
+            and (
+                self.material
+                or isinstance(self.texture_uniforms.get("u_tex_diffuse", renpy.display.im.Null("#fff")),
+                    (renpy.display.im.UnoptimizedTexture, renpy.display.im.ImageBase))
+            )
+            and all(type(v) in _IMMUTABLE_UNIFORM_TYPES for v in self.uniforms.values())
+        )
+        settled_key = None
+        if static_eligible:
+            settled_key = (
+                im_cache.clear_generation,
+                tex_loader_gen,
+                tuple(self.shaders),
+                self.cast_shadows,
+                self.frustum_cull,
+                self.material_alpha,
+                self.material,
+                progressive,
+                self.light_overrides,
+                tuple(self.uniforms.items()),
+                tuple(self.texture_uniforms.items()),
+                self.material_overrides,
+                self.node_overrides if self.scene else (),
+            )
+            cached = _settled_renders.get(self)
+            if cached is not None:
+                cache_ok = (
+                    cached[0]() is model_data
+                    and cached[1] == settled_key
+                    and not any(r.killed for r in cached[5])
+                )
+                tex_entries = cached[6]
+                if cache_ok and tex_entries:
+                    for t, ce in tex_entries:
+                        if im_cache.cache.get(t) is not ce or ce.texture is None:
+                            cache_ok = False
+                            break
+                        if progressive and not im_cache._texture_loaded(ce.texture):
+                            cache_ok = False
+                            break
+                    if cache_ok and cached[7] != im_cache.time:
+                        with im_cache.lock:
+                            for t, ce in tex_entries:
+                                if im_cache.cache.get(t) is not ce or ce.texture is None:
+                                    cache_ok = False
+                                    break
+                            if cache_ok:
+                                cur_time = im_cache.time
+                                for t, ce in tex_entries:
+                                    ce.time = cur_time
+                                    im_cache.shown.add(t)
+                                cached[7] = cur_time
+                if cache_ok:
+                    rv = Render(0, 0)
+                    rv.properties = dict(cached[3])
+                    if cached[4]:
+                        for k, v in cached[4].items():
+                            rv.add_uniform(k, v)
+                    for cr in cached[2]:
+                        rv.blit(cr, (0, 0))
+                    if self.progressive_textures:
+                        _settled_progressive.add(self)
+                    return rv
+                _settled_renders.pop(self, None)
+
         matrices, visible, weights = self._pose(model_data, st, include_weights=True)
         deformed = model_data.deformed.setdefault(self, {}) if self.scene else {}
+        deformed_frames = model_data.deformed_frames.setdefault(self, {}) if self.scene else {}
+        frame_token = (getattr(renpy.display.interface, "frame_time", 0.0), renpy.config.frames)
         skins = {}
 
-        im_cache = renpy.display.im.cache
         use_reveal_shader = progressive and ("renpy.gltf.pbr" in self.shaders or "renpy.gltf.unlit" in self.shaders)
         pending_any = False
         revealing_any = False
@@ -2501,8 +2715,22 @@ class GLTFModel(Displayable):
                     if previous is not None and previous[0] == signature:
                         mesh = previous[1]
                     else:
-                        mesh = _deform_geometry(mi.deformation, morph, bones)
+                        reuse = (
+                            previous[1]
+                            if previous is not None and (
+                                deformed_frames.get(bi) != frame_token
+                                or not getattr(renpy.display.interface, "started", False)
+                            )
+                            else None
+                        )
+                        try:
+                            mesh = _deform_geometry(mi.deformation, morph, bones, reuse)
+                        except Exception:
+                            deformed.pop(bi, None)
+                            deformed_frames.pop(bi, None)
+                            raise
                         deformed[bi] = signature, mesh
+                        deformed_frames[bi] = frame_token
             cr.mesh = mesh
             if self.frustum_cull:
                 cr.add_property("frustum_cull", True)
@@ -2570,6 +2798,81 @@ class GLTFModel(Displayable):
         rv.add_property("texture_wrap", (renpy.uguu.GL_REPEAT, renpy.uguu.GL_REPEAT))
         rv.add_property("cull_face", "ccw")
 
+        if static_eligible and not pending_any and not revealing_any:
+            crs = tuple(item[0] for item in rv.children)
+            render_seen = set()
+            render_list = []
+            for cr in crs:
+                rid = id(cr)
+                if rid not in render_seen:
+                    render_seen.add(rid)
+                    render_list.append(cr)
+                if cr.children:
+                    for item in cr.children:
+                        child_r = item[0]
+                        if isinstance(child_r, CRender):
+                            cid = id(child_r)
+                            if cid not in render_seen:
+                                render_seen.add(cid)
+                                render_list.append(child_r)
+                if cr.uniforms:
+                    for uval in cr.uniforms.values():
+                        if isinstance(uval, CRender):
+                            uid = id(uval)
+                            if uid not in render_seen:
+                                render_seen.add(uid)
+                                render_list.append(uval)
+            if rv.uniforms:
+                for uval in rv.uniforms.values():
+                    if isinstance(uval, CRender):
+                        uid = id(uval)
+                        if uid not in render_seen:
+                            render_seen.add(uid)
+                            render_list.append(uval)
+
+            tex_seen = set()
+            cache_textures = []
+            for t in textures:
+                if isinstance(t, renpy.display.im.ImageBase) and t.cache and not _is_null_texture(t) and t not in tex_seen:
+                    tex_seen.add(t)
+                    cache_textures.append(t)
+            if not self.material:
+                fallback_tex = self.texture_uniforms.get("u_tex_diffuse")
+                if (
+                    isinstance(fallback_tex, renpy.display.im.ImageBase)
+                    and fallback_tex.cache
+                    and not _is_null_texture(fallback_tex)
+                    and fallback_tex not in tex_seen
+                ):
+                    tex_seen.add(fallback_tex)
+                    cache_textures.append(fallback_tex)
+
+            tex_entries = []
+            tex_all_live = True
+            for t in cache_textures:
+                ce = im_cache.cache.get(t)
+                if ce is None or ce.texture is None:
+                    tex_all_live = False
+                    break
+                tex_entries.append((t, ce))
+
+            if tex_all_live:
+                _settled_renders[self] = [
+                    weakref.ref(model_data),
+                    settled_key,
+                    crs,
+                    dict(rv.properties or {}),
+                    dict(rv.uniforms or {}),
+                    tuple(render_list),
+                    tuple(tex_entries),
+                    im_cache.time,
+                ]
+                if len(_settled_casters) > 8192:
+                    _settled_casters.clear()
+                for cr in crs:
+                    if isinstance(cr.mesh, Mesh3):
+                        _settled_casters[id(cr)] = (weakref.ref(self), weakref.ref(cr.mesh), cr.uniforms, cr.properties)
+
         return rv
 
     def visit(self):
@@ -2580,21 +2883,18 @@ class GLTFModel(Displayable):
         else:
             return [ ]
 
-    def predict_shaders(self, shaders):
+    def _shader_variant_tuples(self, data, shaders):
         reveal = (("renpy.gltf.reveal",)
             if self.progressive_textures and ("renpy.gltf.pbr" in self.shaders or "renpy.gltf.unlit" in self.shaders)
             else ())
         variants = {tuple(self.shaders) + reveal}
-        if "renpy.gltf.pbr" in self.shaders:
-            with cache_lock:
-                data = cache.get(self.cache_key)
-            if data is not None:
-                materials = self._prepared(data)[0]
-                for mesh in data.mesh_info:
-                    values = dict(mesh.uniforms)
-                    values.update(self.uniforms)
-                    values.update(materials.get(mesh.material_index, ({}, {}))[0])
-                    variants.add(tuple(self.shaders) + renpy.gl2.gltf.material_parts(values) + reveal)
+        if "renpy.gltf.pbr" in self.shaders and data is not None:
+            materials = self._prepared(data)[0]
+            for mesh in data.mesh_info:
+                values = dict(mesh.uniforms)
+                values.update(self.uniforms)
+                values.update(materials.get(mesh.material_index, ({}, {}))[0])
+                variants.add(tuple(self.shaders) + renpy.gl2.gltf.material_parts(values) + reveal)
         parents = [shaders]
         if "renpy.gltf.peel_color" in shaders:
             base = tuple(part for part in shaders if part != "renpy.gltf.peel_color")
@@ -2608,9 +2908,19 @@ class GLTFModel(Displayable):
                 parents = plain
             else:
                 parents.extend(plain)
-        for parent in parents:
-            for variant in variants:
-                renpy.gl2.gl2shadercache.predict_shader(parent + variant)
+        return [parent + variant for parent in parents for variant in variants]
+
+    def predict_shaders(self, shaders):
+        data = None
+        if "renpy.gltf.pbr" in self.shaders:
+            with cache_lock:
+                data = cache.get(self.cache_key)
+                if data is None:
+                    _pending_shader_parents.setdefault(self, set()).add(shaders)
+                else:
+                    _pending_shader_parents.pop(self, None)
+        for combo in self._shader_variant_tuples(data, shaders):
+            renpy.gl2.gl2shadercache.predict_shader(combo)
         return ()
 
     def predict_one(self):
@@ -3496,6 +3806,8 @@ class GLTFScene(Displayable):
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.environment",))
         if self.shadows:
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow",))
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow_opaque",))
+            renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow_opaque_radial",))
             renpy.gl2.gl2shadercache.predict_shader(("renpy.gltf.shadow_copy",))
         inherited = ("renpy.gltf.cascades",) if self.shadow_cascades > 1 else ()
         if self.physical_lighting:
@@ -3727,6 +4039,7 @@ def preload():
                 _async_loading.add(key)
 
         for i, data in hits:
+            _enqueue_loaded_model_assets((i,), data)
             # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
             for d in i._prepared(data)[3]:
                 renpy.display.im.cache.preload_image(d)
@@ -3740,8 +4053,10 @@ def preload():
         return
 
     for i in active:
+        data = i.load()
+        _enqueue_loaded_model_assets((i,), data)
         # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
-        for d in i._prepared(i.load())[3]:
+        for d in i._prepared(data)[3]:
             renpy.display.im.cache.preload_image(d)
 
 

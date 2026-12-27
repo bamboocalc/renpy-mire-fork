@@ -414,11 +414,14 @@ Display
     driver's limit. A value of 1 disables anisotropic filtering. The
     default of None uses the driver's limit.
 
-.. var:: config.gl_program_cache = False
+.. var:: config.gl_program_cache = None
 
     If True, Ren'Py caches compiled OpenGL programs on disk for reuse on
     subsequent launches. This can reduce shader loading time on supported
     native renderers. Unsupported renderers compile shaders normally.
+    When None (the default), this is enabled on desktop platforms and
+    disabled on mobile and web. Games with a :var:`config.script_version`
+    of 8.5 or earlier use False.
 
 .. var:: config.gl_resize = True
 

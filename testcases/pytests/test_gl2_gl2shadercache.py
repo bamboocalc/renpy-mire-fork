@@ -861,3 +861,181 @@ def test_loading_keeps_order_of_ordered_parts(mocker, make_sources, tmp_path, ad
 
     assert orders == {("test_order.a", "test_order.b")}
     assert not cache.missing
+
+
+def test_parallel_shader_compile_state_machine_and_on_demand_finalize(
+    mocker, monkeypatch, shader_parts, tmp_path
+) -> None:
+    """Async compiles start without blocking, skip polling spin when busy, finalize on ready or get(), and save binary."""
+    created = []
+
+    class FakeProgram:
+        def __init__(self, name, vertex, fragment, variable_specs=None) -> None:
+            self.name = name
+            self.vertex = vertex
+            self.fragment = fragment
+            self.variable_specs = variable_specs
+            self.ready = False
+            self.started = False
+            self.finished = False
+            self.loaded_sync = False
+            self.binary_hint = False
+            created.append(self)
+
+        def make_binary_retrievable(self) -> None:
+            self.binary_hint = True
+
+        def start_load(self) -> None:
+            self.started = True
+
+        def is_ready(self) -> bool:
+            return self.ready
+
+        def finish_load(self) -> None:
+            self.finished = True
+
+        def load(self) -> None:
+            self.loaded_sync = True
+
+        def get_binary(self):
+            return (1, b"bin")
+
+    shadercache.ShaderPart(renpy.config.default_shader, glsl=300)
+    shadercache.ShaderPart("test_async.a", glsl=300)
+    shadercache.ShaderPart("test_async.b", glsl=300)
+    mocker.patch.object(gl2shader, "Program", FakeProgram)
+    mocker.patch.object(renpy.config, "gl_program_cache", True)
+    mocker.patch.object(renpy.config, "savedir", str(tmp_path / "saves"))
+    monkeypatch.delenv("RENPY_GL_PROGRAM_CACHE", raising=False)
+    monkeypatch.delenv("RENPY_GL_PARALLEL_SHADER_COMPILE", raising=False)
+
+    cache = shadercache.ShaderCache(
+        str(tmp_path / "shaders.txt"),
+        False,
+        330,
+        driver=("v", "r", "4.6", "4.60"),
+        binary_supported=True,
+        parallel_compile=True,
+    )
+    store_spy = mocker.spy(cache, "store_program_binary")
+
+    cache.predict(("test_async.a",))
+    cache.predict(("test_async.b",))
+    assert cache.preload_predicted(nonblocking=True) is True
+    assert cache.preload_predicted(nonblocking=True) is True
+    assert len(created) == 2
+    assert all(p.started and not p.finished and not p.loaded_sync and p.binary_hint for p in created)
+    assert len(cache.in_flight) == 2
+
+    # When no in-flight program is ready and predicted is empty, preload returns False without spinning.
+    assert cache.preload_predicted(nonblocking=True) is False
+
+    # Idle program cache save waits while in_flight or queued predictions remain.
+    cache.program_cache_dirty = True
+    save_spy = mocker.patch.object(cache, "save_program_cache")
+    cache.save_program_cache_if_idle()
+    save_spy.assert_not_called()
+
+    # Ready first program finalizes cooperatively and stores its binary.
+    created[0].ready = True
+    assert cache.preload_predicted(nonblocking=True) is True
+    assert created[0].finished is True
+    assert store_spy.call_count == 1
+    assert len(cache.in_flight) == 1
+
+    # Demanding the still-in-flight second program via get() finalizes it on demand.
+    prog_b = cache.get(("test_async.b",))
+    assert prog_b is created[1]
+    assert created[1].finished is True
+    assert store_spy.call_count == 2
+    assert not cache.in_flight
+
+    # Queued worker-thread predictions drain on the main thread and block idle save until processed.
+    cache.enqueue_predict(("test_async.c",))
+    shadercache.ShaderPart("test_async.c", glsl=300)
+    assert shadercache.has_predicted_shaders(cache) is True
+    cache.save_program_cache_if_idle()
+    save_spy.assert_not_called()
+
+
+def test_nonblocking_preload_loads_cached_binary_without_parallel_compile(
+    mocker, monkeypatch, shader_parts, tmp_path
+) -> None:
+    """Without parallel compile, nonblocking preload only loads cached binaries and never blocks on source compile."""
+    calls = []
+
+    class FakeProgram:
+        def __init__(self, name, vertex, fragment, variable_specs=None) -> None:
+            self.name = name
+            self.vertex = vertex
+            self.fragment = fragment
+            self.variable_specs = variable_specs
+
+        def load_binary(self, binary) -> bool:
+            calls.append(("binary", self.name))
+            return True
+
+        def load(self) -> None:
+            calls.append(("compile", self.name))
+
+    shadercache.ShaderPart(renpy.config.default_shader, glsl=300)
+    shadercache.ShaderPart("test_nb.miss", glsl=300)
+    shadercache.ShaderPart("test_nb.hit", glsl=300)
+    mocker.patch.object(gl2shader, "Program", FakeProgram)
+    mocker.patch.object(renpy.config, "gl_program_cache", True)
+    mocker.patch.object(renpy.config, "savedir", str(tmp_path / "saves"))
+    monkeypatch.delenv("RENPY_GL_PROGRAM_CACHE", raising=False)
+    monkeypatch.setenv("RENPY_GL_PARALLEL_SHADER_COMPILE", "0")
+
+    cache = shadercache.ShaderCache(
+        str(tmp_path / "shaders.txt"),
+        False,
+        330,
+        driver=("v", "r", "4.6", "4.60"),
+        binary_supported=True,
+        parallel_compile=True,
+    )
+    assert cache.parallel_compile is False
+
+    hit_norm = cache._normalize_partnames(("test_nb.hit",))
+    hit_key = shadercache.shader_program_key(hit_norm, cache.version)
+    hit_digest = shadercache.shader_recipe_digest(hit_norm, cache.gles, cache.version)
+    cache.program_cache_loaded = True
+    cache.program_cache[hit_key] = (hit_digest, 1, b"bin", b"", b"", b"[]")
+
+    cache.predict(("test_nb.miss",))
+    cache.predict(("test_nb.hit",))
+
+    assert cache.preload_predicted(nonblocking=True) is True
+    assert calls == [("binary", hit_norm)]
+    assert hit_norm in cache.cache
+    # The uncached shader stays queued for an expensive frame without blocking.
+    assert cache.preload_predicted(nonblocking=True) is False
+    assert cache._normalize_partnames(("test_nb.miss",)) in cache.predicted
+
+
+def test_gl_program_cache_defaults_on_desktop_and_respects_env_override(mocker, monkeypatch, tmp_path) -> None:
+    """gl_program_cache=None enables program binaries on desktop, disables on mobile/web, and honors env=0."""
+    mocker.patch.object(renpy.config, "gl_program_cache", None)
+    mocker.patch.object(renpy.config, "savedir", str(tmp_path / "saves"))
+    monkeypatch.delenv("RENPY_GL_PROGRAM_CACHE", raising=False)
+
+    mocker.patch.object(renpy, "mobile", False)
+    mocker.patch.object(renpy, "emscripten", False)
+    desktop = shadercache.ShaderCache(
+        str(tmp_path / "shaders.txt"), False, 330, driver=("v", "r", "4.6", "4.60"), binary_supported=True
+    )
+    assert desktop.program_binary_supported is True
+
+    mocker.patch.object(renpy, "mobile", True)
+    mobile = shadercache.ShaderCache(
+        str(tmp_path / "shaders.txt"), True, 300, driver=("v", "r", "3.2", "3.20"), binary_supported=True
+    )
+    assert mobile.program_binary_supported is False
+
+    mocker.patch.object(renpy, "mobile", False)
+    monkeypatch.setenv("RENPY_GL_PROGRAM_CACHE", "0")
+    disabled = shadercache.ShaderCache(
+        str(tmp_path / "shaders.txt"), False, 330, driver=("v", "r", "4.6", "4.60"), binary_supported=True
+    )
+    assert disabled.program_binary_supported is False

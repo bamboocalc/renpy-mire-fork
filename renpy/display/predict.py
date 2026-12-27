@@ -344,11 +344,11 @@ def prediction_task(root_widget: renpy.display.displayable.Displayable):
 
         yield from predict_registered_shaders()
 
-        # Pre-build shader combinations exposed by prediction during idle turns only.
+        # Pre-build shader combinations exposed by prediction without blocking animated frames.
         while renpy.gl2.gl2shadercache.has_predicted_shaders():
-            if not getattr(renpy.game.interface, "tasks_expensive", True):
+            expensive = getattr(renpy.game.interface, "tasks_expensive", True)
+            if not renpy.gl2.gl2shadercache.preload_predicted_shader(nonblocking=not expensive):
                 break
-            renpy.gl2.gl2shadercache.preload_predicted_shader()
             yield from predict_sleep()
 
     finally:

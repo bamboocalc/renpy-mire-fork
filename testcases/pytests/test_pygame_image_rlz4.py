@@ -90,9 +90,13 @@ def test_opaque_flag_comes_from_the_header(channels, opaque):
         pytest.param(header(1, 1, magic=b"RLZ5") + literals_block(bytes(4)), id="magic"),
         pytest.param(header(0, 1) + literals_block(b""), id="zero-width"),
         pytest.param(header(1, 0) + literals_block(b""), id="zero-height"),
+        pytest.param(header(1, 1, channels=1) + literals_block(bytes(2)), id="channels-1"),
         pytest.param(header(1, 1, channels=5) + literals_block(bytes(4)), id="channels"),
         pytest.param(header(2, 1) + literals_block(bytes(4)), id="too-few-pixels"),
         pytest.param(header(1, 1) + literals_block(bytes(8)), id="too-many-pixels"),
+        pytest.param(header(2, 1, channels=2) + literals_block(bytes(2)), id="rg8-too-few-pixels"),
+        pytest.param(header(1, 1, channels=2) + literals_block(bytes(4)), id="rg8-too-many-pixels"),
+        pytest.param(header(1, 1, channels=2) + literals_block(bytes(2))[:-1], id="rg8-truncated-block"),
         pytest.param(header(1, 1) + literals_block(bytes(4))[:-1], id="truncated-block"),
         pytest.param(header(1, 1) + bytes((0x4F, 1, 2, 3, 4, 9, 0, 0)), id="match-before-start"),
         pytest.param(header(65536, 8192) + literals_block(bytes(4)), id="larger-than-int"),
@@ -103,3 +107,47 @@ def test_malformed_files_fail(data):
 
     with pytest.raises(pygame.error):
         load(data)
+
+
+@pytest.mark.parametrize("w, h", [(1, 1), (2, 1), (3, 5), (7, 3)])
+def test_rg8_channels_2_direct_and_rgba_fallback(w, h):
+    """channels=2 decodes directly to RG8Image when allow_rg8=True and expands to (R,G,0,255) otherwise."""
+    from renpy.display import pgrender
+
+    rg = bytes(((i * 37) % 256) for i in range(w * h * 2))
+    data = header(w, h, channels=2) + literals_block(rg)
+
+    rg8 = pygame.image.load(io.BytesIO(data), "map.rlz4", allow_rg8=True)
+    assert isinstance(rg8, pygame.surface.RG8Image)
+    assert rg8.get_size() == (w, h)
+    assert rg8.opaque is True
+    assert bytes(memoryview(rg8)) == rg
+
+    expanded = pygame.image.load(io.BytesIO(data), "map.rlz4")
+    assert isinstance(expanded, pygame.Surface)
+    assert expanded.get_size() == (w, h)
+    assert expanded.opaque is True
+    expected_rgba = bytes(v for i in range(w * h) for v in (rg[i * 2], rg[i * 2 + 1], 0, 255))
+    assert bytes(expanded.get_buffer()) == expected_rgba
+
+    # pgrender.load_image preserves RG8Image when copy=False and expands when copy=True.
+    direct = pgrender.load_image(io.BytesIO(data), "renamed.png", copy=False, allow_rg8=True)
+    assert isinstance(direct, pygame.surface.RG8Image)
+    copied = pgrender.load_image(io.BytesIO(data), "renamed.png", copy=True, allow_rg8=True)
+    assert isinstance(copied, pygame.Surface)
+    assert copied.opaque is True
+    assert tuple(copied.get_at((0, 0))) == (rg[0], rg[1], 0, 255)
+
+
+def test_rg8_back_reference_repeats_pair():
+    """LZ4 matches decompress 2-byte RG pairs identically for direct RG8 and RGBA fallback."""
+    pair = bytes((123, 234))
+    # 2 literal bytes, then a 30-byte match at offset 2, then 12 literal bytes (total 44 bytes = 22 pixels).
+    block = bytes([0x2F]) + pair + struct.pack("<H", 2) + length_bytes(30 - 4 - 15) + bytes([0xC0]) + pair * 6
+    data = header(11, 2, channels=2) + block
+
+    rg8 = pygame.image.load(io.BytesIO(data), "map.rlz4", allow_rg8=True)
+    assert bytes(memoryview(rg8)) == pair * 22
+
+    surf = pygame.image.load(io.BytesIO(data), "map.rlz4")
+    assert bytes(surf.get_buffer()) == bytes((123, 234, 0, 255)) * 22

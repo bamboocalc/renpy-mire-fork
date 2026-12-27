@@ -23,13 +23,23 @@ from renpy.uguu.gl cimport *
 from renpy.gl2.gl2shader cimport Program
 from renpy.gl2.gl2model cimport GL2Model
 from renpy.gl2.gl2draw cimport GL2Draw
-from renpy.pygame.surface cimport Surface
+from renpy.pygame.surface cimport Surface, RG8Image
 
 ctypedef void (__stdcall *TextureStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) noexcept nogil
 ctypedef void *(__stdcall *FenceSyncFn)(GLenum, GLbitfield) noexcept nogil
 ctypedef GLenum (__stdcall *ClientWaitSyncFn)(void *, GLbitfield, GLuint64) noexcept nogil
 ctypedef void (__stdcall *WaitSyncFn)(void *, GLbitfield, GLuint64) noexcept nogil
 ctypedef void (__stdcall *DeleteSyncFn)(void *) noexcept nogil
+
+cdef enum:
+    PBO_RING_SIZE = 3
+    UPLOAD_WORKER_MAX_INFLIGHT = 4
+
+cdef struct PBORing:
+    GLuint buffers[3]
+    Py_ssize_t sizes[3]
+    int index
+    bint initialized
 
 cdef class TextureLoader:
 
@@ -63,8 +73,14 @@ cdef class TextureLoader:
     # The queue of textures that need to be loaded.
     cdef object texture_load_queue
     cdef object upload_worker
-    cdef object upload_future
-    cdef object upload_texture
+    cdef object upload_inflight
+    cdef set upload_inflight_set
+    cdef Py_ssize_t upload_inflight_bytes
+    cdef object mesh_upload_queue
+    cdef object mesh_upload_inflight
+    cdef set mesh_upload_inflight_set
+    cdef PBORing main_pbo_ring
+    cdef bint worker_pbo_trim_pending
     cdef bint upload_unavailable
 
     # The maximum size of a texture.
@@ -77,6 +93,7 @@ cdef class TextureLoader:
     cdef public object compressed_formats
 
     cdef readonly bint srgb_textures
+    cdef readonly bint rg8_textures
     cdef readonly bint hdr_targets
     cdef public GLint max_samples
     cdef set validated_fbo_formats
@@ -132,6 +149,14 @@ cdef class TextureLoader:
 
     cdef void delete_texture(self, GLuint number)
 
+    cdef bint _drain_completed_uploads(TextureLoader self)
+
+    cdef void _commit_upload(TextureLoader self, GLTexture texture, bint ok, Py_ssize_t inflight_bytes)
+
+    cdef bint _drain_completed_mesh_uploads(TextureLoader self)
+
+    cdef void _commit_mesh_upload(TextureLoader self, object job, bint ok)
+
 
 cdef class GLTexture(GL2Model):
 
@@ -154,11 +179,14 @@ cdef class GLTexture(GL2Model):
     # that.
     cdef Surface surface
 
+    # Packed 2-channel (R, G) payload for lossless GL_RG8 upload, or None.
+    cdef RG8Image rg8_image
+
     # The CompressedImage to upload instead of a surface, or None.
     cdef object compressed
 
-    cdef bint uploading
-    cdef int upload_y
+    cdef public bint uploading
+    cdef public int upload_y
 
     # Staging fields written only by _SurfaceUploadWorker and committed on the main thread.
     cdef GLuint worker_number
@@ -220,6 +248,8 @@ cdef class GLTexture(GL2Model):
     cdef void finish_render_target(self, GLuint texture, bint direct)
 
     cdef bint has_mipmaps(self)
+
+    cdef Py_ssize_t _pending_bytes(GLTexture self)
 
     cdef bint from_yuv_plane_pointer(self, const unsigned char *data, int width, int height, GLenum format, bint mipmap)
 

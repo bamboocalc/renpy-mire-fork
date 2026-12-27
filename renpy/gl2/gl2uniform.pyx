@@ -178,7 +178,7 @@ ctypedef fused GLNumber:
     GLint
 
 
-cdef int _fill_array(l, GLNumber *values, int length) except -1:
+cdef int _fill_array(l, GLNumber *values, int length, bint *out_immutable) except -1:
     """
     Fills `values` from a list of numbers or tuples containing numbers.
 
@@ -187,10 +187,16 @@ cdef int _fill_array(l, GLNumber *values, int length) except -1:
     """
 
     cdef int index = 0
+    cdef bint immutable = (type(l) is tuple)
+    cdef object item_type, leaf_type
 
     for i in l:
-        if type(i) is tuple:
+        item_type = type(i)
+        if item_type is tuple:
             for j in i:
+                leaf_type = type(j)
+                if immutable and leaf_type is not float and leaf_type is not int and leaf_type is not bool:
+                    immutable = False
                 if index < length:
                     if GLNumber is GLfloat:
                         values[index] = <float> j
@@ -199,6 +205,8 @@ cdef int _fill_array(l, GLNumber *values, int length) except -1:
 
                 index += 1
         else:
+            if immutable and item_type is not float and item_type is not int and item_type is not bool:
+                immutable = False
             if index < length:
                 if GLNumber is GLfloat:
                     values[index] = <float> i
@@ -215,6 +223,7 @@ cdef int _fill_array(l, GLNumber *values, int length) except -1:
 
         raise Exception(f"Expected {length} {kind}, got {index}.")
 
+    out_immutable[0] = immutable
     return 0
 
 
@@ -243,94 +252,164 @@ cdef class ArraySetter(Setter):
     "The number of elements in the array."
 
     cdef void *scratch
+    cdef void *previous
+    cdef size_t byte_size
+    cdef unsigned long long serial
+    cdef object cached_tuple
 
     def __cinit__(self, uniform_name, uniform_type, GLint location, Getter getter, int length):
         if length < 0:
             raise ValueError("Uniform array length must not be negative.")
 
-        cdef size_t size = max(length, 1) * ARRAY_ELEMENT_SIZES[uniform_type]
-        self.scratch = PyMem_Malloc(size)
-
+        self.byte_size = <size_t> length * ARRAY_ELEMENT_SIZES[uniform_type]
+        cdef size_t alloc_size = self.byte_size if self.byte_size > 0 else 1
+        self.scratch = PyMem_Malloc(alloc_size)
         if self.scratch == NULL:
             raise MemoryError()
 
+        self.previous = PyMem_Malloc(alloc_size)
+        if self.previous == NULL:
+            PyMem_Free(self.scratch)
+            self.scratch = NULL
+            raise MemoryError()
+
         self.length = length
+        self.serial = 0
+        self.cached_tuple = None
 
     def __init__(self, uniform_name, uniform_type, GLint location, Getter getter, int length):
         Setter.__init__(self, uniform_name, uniform_type, location, getter)
 
     def __dealloc__(self):
-        PyMem_Free(self.scratch)
+        if self.scratch != NULL:
+            PyMem_Free(self.scratch)
+            self.scratch = NULL
+        if self.previous != NULL:
+            PyMem_Free(self.previous)
+            self.previous = NULL
+
+    cdef inline bint same_immutable(self, GLStateCache cache, object value) noexcept:
+        return self.serial == cache.reset_serial and self.cached_tuple is not None and value is self.cached_tuple
+
+    cdef inline bint changed(self, GLStateCache cache, object value, bint immutable) noexcept:
+        if self.serial == cache.reset_serial and (self.byte_size == 0 or not memcmp(self.previous, self.scratch, self.byte_size)):
+            self.cached_tuple = value if immutable else None
+            return False
+        if self.byte_size:
+            memcpy(self.previous, self.scratch, self.byte_size)
+        self.serial = cache.reset_serial
+        self.cached_tuple = value if immutable else None
+        return True
 
 
 cdef class FloatArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLfloat *values = <GLfloat *> self.scratch
-        _fill_array(value, values, self.length)
-        glUniform1fv(self.location, self.length, values)
+        _fill_array(value, values, self.length, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform1fv(self.location, self.length, values)
 
 
 cdef class Vec2ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLfloat *values = <GLfloat *> self.scratch
-        _fill_array(value, values, self.length * 2)
-        glUniform2fv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 2, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform2fv(self.location, self.length, values)
 
 
 cdef class Vec3ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLfloat *values = <GLfloat *> self.scratch
-        _fill_array(value, values, self.length * 3)
-        glUniform3fv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 3, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform3fv(self.location, self.length, values)
 
 
 cdef class Vec4ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLfloat *values = <GLfloat *> self.scratch
-        _fill_array(value, values, self.length * 4)
-        glUniform4fv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 4, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform4fv(self.location, self.length, values)
 
 
 cdef class IntArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLint *values = <GLint *> self.scratch
-        _fill_array(value, values, self.length)
-        glUniform1iv(self.location, self.length, values)
+        _fill_array(value, values, self.length, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform1iv(self.location, self.length, values)
 
 
 cdef class IVec2ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLint *values = <GLint *> self.scratch
-        _fill_array(value, values, self.length * 2)
-        glUniform2iv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 2, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform2iv(self.location, self.length, values)
 
 
 cdef class IVec3ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLint *values = <GLint *> self.scratch
-        _fill_array(value, values, self.length * 3)
-        glUniform3iv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 3, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform3iv(self.location, self.length, values)
 
 
 cdef class IVec4ArraySetter(ArraySetter):
 
     cdef object set(self, GL2DrawingContext context, value):
+        cdef GLStateCache cache = context.state_cache
+        if self.same_immutable(cache, value):
+            return
+        cdef bint immutable = False
         cdef GLint *values = <GLint *> self.scratch
-        _fill_array(value, values, self.length * 4)
-        glUniform4iv(self.location, self.length, values)
+        _fill_array(value, values, self.length * 4, &immutable)
+        if self.changed(cache, value, immutable):
+            glUniform4iv(self.location, self.length, values)
 
 cdef class Mat4ArraySetter(ArraySetter):
     cdef object set(self, GL2DrawingContext context, value):
         cdef GLfloat *values = <GLfloat *> self.scratch
         cdef Matrix matrix
-        cdef int i, j
+        cdef int i
         if len(value) != self.length:
             raise ValueError(f"Expected {self.length} matrices, got {len(value)}.")
         for i in range(self.length):
@@ -338,9 +417,9 @@ cdef class Mat4ArraySetter(ArraySetter):
             # Typed assignment admits None, whose fields would be read through a null pointer.
             if matrix is None:
                 raise TypeError(f"Expected {self.length} matrices, got None at index {i}.")
-            for j in range(16):
-                values[i * 16 + j] = matrix.m[j]
-        glUniformMatrix4fv(self.location, self.length, GL_FALSE, values)
+            memcpy(&values[i * 16], matrix.m, 16 * sizeof(GLfloat))
+        if self.changed(context.state_cache, value, False):
+            glUniformMatrix4fv(self.location, self.length, GL_FALSE, values)
 
 
 ARRAY_SETTERS = {
@@ -702,11 +781,14 @@ cdef class TransposeGetter(Getter):
 
     cdef Getter getter
     cdef Matrix matrix
+    cdef Matrix previous
+    cdef bint valid
 
     def __init__(self, uniform_name, getter):
         Getter.__init__(self, uniform_name)
         self.getter = getter
         self.matrix = Matrix(None)
+        self.previous = Matrix(None)
 
     def __repr__(self):
         return f"TransposeGetter({self.getter!r})"
@@ -715,8 +797,13 @@ cdef class TransposeGetter(Getter):
         value = self.getter.get(context, model)
 
         if type(value) is Matrix:
+            if self.valid and memcmp(self.previous.m, (<Matrix>value).m, 16 * sizeof(float)) == 0:
+                return self.matrix
+            self.valid = False
             self.matrix.ctake(value)
             self.matrix.inplace_transpose()
+            self.previous.ctake(value)
+            self.valid = True
             return self.matrix
         else:
             raise TypeError("TransposeGetter only works with Matrix values.")
@@ -726,11 +813,14 @@ cdef class InverseTransposeGetter(Getter):
 
     cdef Getter getter
     cdef Matrix matrix
+    cdef Matrix previous
+    cdef bint valid
 
     def __init__(self, uniform_name, getter):
         Getter.__init__(self, uniform_name)
         self.getter = getter
         self.matrix = Matrix(None)
+        self.previous = Matrix(None)
 
     def __repr__(self):
         return f"InverseTransposeGetter({self.getter!r})"
@@ -739,9 +829,14 @@ cdef class InverseTransposeGetter(Getter):
         value = self.getter.get(context, model)
 
         if type(value) is Matrix:
+            if self.valid and memcmp(self.previous.m, (<Matrix>value).m, 16 * sizeof(float)) == 0:
+                return self.matrix
+            self.valid = False
             self.matrix.ctake(value)
             self.matrix.inplace_inverse()
             self.matrix.inplace_transpose()
+            self.previous.ctake(value)
+            self.valid = True
             return self.matrix
         else:
             raise TypeError("InverseTransposeGetter only works with Matrix values.")

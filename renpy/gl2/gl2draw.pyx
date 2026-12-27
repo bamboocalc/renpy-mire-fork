@@ -28,7 +28,7 @@ DEF ANGLE = False
 DEF GL_SAMPLE_ALPHA_TO_ONE = 0x809F
 
 from libc.stdlib cimport malloc, free
-from libc.math cimport roundf
+from libc.math cimport roundf, floorf, log2f, fabsf
 from libc.stdint cimport uint64_t
 from renpy.pygame.sdl cimport *
 from renpy.uguu.gl cimport *
@@ -65,8 +65,9 @@ from renpy.gl2.gl2polygon cimport Polygon
 from renpy.gl2.gl2model cimport GL2Model
 
 from renpy.gl2.gl2texture import Texture, TextureLoader
+from renpy.gl2.gl2texture cimport GLTexture
 from renpy.gl2.gl2shader cimport Program
-from renpy.gl2.gl2shader import supports_program_binaries
+from renpy.gl2.gl2shader import supports_parallel_shader_compile, supports_program_binaries
 from renpy.gl2.gl2shadercache import ShaderCache, localize_uniforms, parse_glsl_version
 from renpy.gl2.gl2statecache cimport GLStateCache
 
@@ -823,7 +824,8 @@ cdef class GL2Draw:
 
         driver = (vendor, renderer, version, glsl)
         binary_supported = supports_program_binaries(self.gles, version, extensions)
-        self.shader_cache = ShaderCache("cache/shaders.txt", self.gles, glsl_version, driver, binary_supported)
+        parallel_compile = supports_parallel_shader_compile(extensions)
+        self.shader_cache = ShaderCache("cache/shaders.txt", self.gles, glsl_version, driver, binary_supported, parallel_compile)
 
         renpy.display.log.write("Emitting shaders as GLSL %s.", self.shader_cache.version)
 
@@ -1617,6 +1619,8 @@ cdef class GL2Draw:
 
         self.state_cache.buffer_frame += 1
         drain_dead_buffers(self.state_cache)
+        if self.texture_loader is not None:
+            self.texture_loader.drain_mesh_uploads()
 
         if renpy.display.video.fullscreen:
             surf = renpy.display.video.render_movie("movie", self.virtual_size[0], self.virtual_size[1])
@@ -1696,6 +1700,9 @@ cdef class GL2Draw:
         Each Render walked is marked loaded, and its uses_depth field set to whether drawing it enables the depth
         test, as compute_render_depth decides.
         """
+
+        if self.texture_loader is not None and self.texture_loader.mesh_upload_inflight:
+            self.texture_loader.drain_mesh_uploads()
 
         if isinstance(what, pygame.Surface):
             what = self.load_texture(what)
@@ -2382,6 +2389,84 @@ def set_cull_face(cull_face):
             glFrontFace(GL_CCW if current_invert_front_face != (cull_face == "both_reverse") else GL_CW)
 
 
+cdef list _snapshot_pool = []
+
+
+cdef GL2DrawingContext _acquire_snapshot(GL2DrawingContext src):
+    cdef GL2DrawingContext rv
+    if _snapshot_pool:
+        rv = _snapshot_pool.pop()
+    else:
+        rv = GL2DrawingContext()
+
+    rv.width = src.width
+    rv.height = src.height
+    rv.debug = src.debug
+    rv.state_cache = src.state_cache
+
+    rv.projection_matrix.ctake(src.projection_matrix)
+    rv.view_matrix.ctake(src.view_matrix)
+    rv.projectionview_matrix.ctake(src.projectionview_matrix)
+    rv.model_matrix.ctake(src.model_matrix)
+
+    rv.clip_polygon = src.clip_polygon
+    rv.scissor = src.scissor
+
+    rv.shaders = src.shaders
+    rv.uniforms = src.uniforms
+    rv.properties = src.properties
+
+    rv.pixel_perfect = src.pixel_perfect
+    rv.has_depth = src.has_depth
+    rv.opaque_models = None
+    rv.transparent_models = None
+    rv.cull_face = src.cull_face
+    rv.pixels_per_unit = src.pixels_per_unit
+
+    return rv
+
+
+cdef inline bint _is_opaque_overwrite_blend(object bf):
+    if bf is None:
+        return True
+    if not isinstance(bf, tuple) or len(bf) != 6:
+        return False
+    cdef unsigned int rgb_eq = bf[0]
+    cdef unsigned int src_rgb = bf[1]
+    cdef unsigned int dst_rgb = bf[2]
+    cdef unsigned int alpha_eq = bf[3]
+    cdef unsigned int src_alpha = bf[4]
+    cdef unsigned int dst_alpha = bf[5]
+    if rgb_eq != GL_FUNC_ADD or alpha_eq != GL_FUNC_ADD:
+        return False
+    if dst_rgb != GL_ZERO or dst_alpha != GL_ZERO:
+        return False
+    if (src_rgb != GL_ZERO and src_rgb != GL_ONE
+            and src_rgb != GL_SRC_COLOR and src_rgb != GL_ONE_MINUS_SRC_COLOR
+            and src_rgb != GL_SRC_ALPHA and src_rgb != GL_ONE_MINUS_SRC_ALPHA):
+        return False
+    if (src_alpha != GL_ZERO and src_alpha != GL_ONE
+            and src_alpha != GL_SRC_COLOR and src_alpha != GL_ONE_MINUS_SRC_COLOR
+            and src_alpha != GL_SRC_ALPHA and src_alpha != GL_ONE_MINUS_SRC_ALPHA):
+        return False
+    return True
+
+
+cdef void _release_snapshot(GL2DrawingContext ctx):
+    if ctx is None:
+        return
+    ctx.shaders = None
+    ctx.uniforms = None
+    ctx.properties = None
+    ctx.clip_polygon = None
+    ctx.scissor = None
+    ctx.opaque_models = None
+    ctx.transparent_models = None
+    ctx.state_cache = None
+    if len(_snapshot_pool) < 512:
+        _snapshot_pool.append(ctx)
+
+
 cdef class GL2DrawingContext:
     """
     This is an object that represents the state of the GL rendering
@@ -2431,6 +2516,7 @@ cdef class GL2DrawingContext:
 
         rv.pixel_perfect = self.pixel_perfect
         rv.has_depth = self.has_depth
+        rv.opaque_models = self.opaque_models
         rv.transparent_models = self.transparent_models
         rv.cull_face = self.cull_face
         rv.pixels_per_unit = self.pixels_per_unit
@@ -2521,9 +2607,17 @@ cdef class GL2DrawingContext:
 
         cdef Mesh mesh = model.mesh
         cdef GL2DrawingContext snapshot
+        cdef GL2DrawingContext prev_ctx
+        cdef bint had_clip_polygon = self.clip_polygon is not None
+        cdef bint opaque_batchable
+        cdef int is_masked, depth_bucket
+        cdef float cx, cy, cz, wx, wy, wz, ww, px, py, pz, pw, ndc_z
+        cdef Matrix vis_m
+        cdef object ptex, shadow_vp
+        cdef long tex_key
 
         # If a clip polygon is in place, clip the mesh with it.
-        if self.clip_polygon is not None:
+        if had_clip_polygon:
 
             if model.reverse is not IDENTITY:
                 self.clip_polygon = self.clip_polygon.multiply_matrix(model.forward)
@@ -2574,11 +2668,79 @@ cdef class GL2DrawingContext:
                 center = ((bounds[0] + bounds[3]) * 0.5, (bounds[1] + bounds[4]) * 0.5,
                     (bounds[2] + bounds[5]) * 0.5)
             depth = (self.view_matrix * self.model_matrix).transform(*center, components=3)[2]
-            snapshot = self.child_context(False)
-            snapshot.transparent_models = None
+            snapshot = _acquire_snapshot(self)
             # shortcut: sort mesh centers by default; GLTFScene transparency_layers enables per-pixel ordering.
             self.transparent_models.append((depth, len(self.transparent_models), snapshot, model, mesh))
             return
+
+        opaque_batchable = (
+            self.opaque_models is not None
+            and not transparent
+            and mode not in ("peel", "layer")
+            and isinstance(mesh, Mesh3)
+            and self.has_depth
+            and self.properties.get("depth_test", True)
+            and not had_clip_polygon
+            and _is_opaque_overwrite_blend(self.properties.get("blend_func"))
+            and "color_mask" not in self.properties
+        )
+        if opaque_batchable:
+            shadow_vp = self.properties.get("gltf_shadow_viewport")
+            if self.opaque_models:
+                prev_ctx = self.opaque_models[-1][6]
+                if prev_ctx.scissor != self.scissor or prev_ctx.properties.get("gltf_shadow_viewport") != shadow_vp:
+                    self.draw_opaque()
+
+            is_masked = 1 if self.uniforms.get("u_material_gltf_alphamode", 0.0) >= 0.5 else 0
+            vis_m = (self.uniforms["u_gltf_shadow_matrix"] if shadow_vp is not None
+                else self.projectionview_matrix)
+            if (<Mesh3>mesh).bounds is not None:
+                bounds = (<Mesh3>mesh).bounds
+                cx = (bounds[0] + bounds[3]) * 0.5
+                cy = (bounds[1] + bounds[4]) * 0.5
+                cz = (bounds[2] + bounds[5]) * 0.5
+            else:
+                cx = cy = cz = 0.0
+            self.model_matrix.transform4(&wx, &wy, &wz, &ww, cx, cy, cz, 1.0)
+            vis_m.transform4(&px, &py, &pz, &pw, wx, wy, wz, ww)
+
+            if fabsf(vis_m.wdx) > 1e-6 or fabsf(vis_m.wdy) > 1e-6 or fabsf(vis_m.wdz) > 1e-6:
+                if pw > 1e-6:
+                    depth_bucket = <int> floorf(log2f(pw) * 4.0)
+                    exact_depth = pw
+                else:
+                    depth_bucket = -1000000
+                    exact_depth = -1e30
+            else:
+                ndc_z = pz / pw if fabsf(pw) > 1e-6 else pz
+                depth_bucket = <int> floorf(ndc_z * 32.0)
+                exact_depth = ndc_z
+
+            ptex = self.uniforms.get("u_tex_base_color")
+            if ptex is None:
+                ptex = self.uniforms.get("u_tex_diffuse")
+            if ptex is None and isinstance(model, GL2Model):
+                ptex = (<GL2Model>model).tex0
+            if type(ptex) is Render:
+                ptex = (<Render>ptex).cached_texture
+            tex_key = (<GLTexture>ptex).number if isinstance(ptex, GLTexture) else id(ptex)
+
+            snapshot = _acquire_snapshot(self)
+            self.opaque_models.append((
+                is_masked,
+                self.shaders,
+                depth_bucket,
+                tex_key,
+                exact_depth,
+                len(self.opaque_models),
+                snapshot,
+                model,
+                mesh,
+            ))
+            return
+
+        if self.opaque_models:
+            self.draw_opaque()
 
         if mode == "layer":
             # Peeled layers report scene depth by the same rule as draw_transparent.
@@ -2659,6 +2821,21 @@ cdef class GL2DrawingContext:
             if shadow_viewport is not None:
                 glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3])
 
+    cdef void draw_opaque(self):
+        cdef GL2DrawingContext ctx
+        pending = self.opaque_models
+        if not pending:
+            return
+        try:
+            if len(pending) > 1:
+                pending.sort()
+            for _is_masked, _shaders, _bucket, _tex_key, _exact_depth, _order, ctx, model, mesh in pending:
+                ctx.draw_mesh(model, mesh)
+        finally:
+            for item in pending:
+                _release_snapshot(item[6])
+            pending.clear()
+
     cdef void draw_transparent(self):
         cdef GL2DrawingContext ctx
         captured = None
@@ -2705,6 +2882,8 @@ cdef class GL2DrawingContext:
                 ctx.draw_mesh(model, mesh)
         finally:
             glDepthMask(True)
+            for item in pending:
+                _release_snapshot(item[2])
             pending.clear()
 
     cdef void clip_to_scissor(self):
@@ -2869,6 +3048,7 @@ cdef class GL2DrawingContext:
                 glDepthFunc(GL_LEQUAL)
 
                 self.has_depth = True
+                self.opaque_models = [ ]
                 self.transparent_models = [ ]
 
             cull_face = r.properties.get("cull_face", False)
@@ -2965,9 +3145,12 @@ cdef class GL2DrawingContext:
                 ctx.draw_one(child)
 
         if has_depth:
+            self.draw_opaque()
             self.draw_transparent()
             self.state_cache.set_depth_test(False)
 
+            self.opaque_models = None
+            self.transparent_models = None
             self.has_depth = False
 
         return 0
@@ -3082,6 +3265,7 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
     ctx.pixel_perfect = True
     # A depth or cull_face property on the top-level render would otherwise persist into later passes.
     ctx.has_depth = False
+    ctx.opaque_models = None
     ctx.transparent_models = None
     ctx.cull_face = None
 
@@ -3111,7 +3295,14 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
         while ctx is not None:
             ctx.uniforms = None
             ctx.properties = None
+            if ctx.opaque_models is not None:
+                for item in ctx.opaque_models:
+                    _release_snapshot(item[6])
+                ctx.opaque_models.clear()
+                ctx.opaque_models = None
             if ctx.transparent_models is not None:
+                for item in ctx.transparent_models:
+                    _release_snapshot(item[2])
                 ctx.transparent_models.clear()
                 ctx.transparent_models = None
 

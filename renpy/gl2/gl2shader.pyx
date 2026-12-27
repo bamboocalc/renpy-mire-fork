@@ -40,10 +40,21 @@ import random
 import re
 
 cdef GLenum TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
+cdef GLenum GL_COMPLETION_STATUS_KHR = 0x91B1
 
 
 class ShaderError(Exception):
     pass
+
+
+def supports_parallel_shader_compile(extensions):
+    if renpy.emscripten:
+        return False
+
+    return (
+        "GL_KHR_parallel_shader_compile" in extensions
+        or "GL_ARB_parallel_shader_compile" in extensions
+    )
 
 
 def supports_program_binaries(gles, version, extensions):
@@ -436,6 +447,10 @@ cdef class Program:
 
     def __init__(self, name, vertex, fragment, variable_specs=None):
         self.name = name
+        self.program = 0
+        self.vertex_shader = 0
+        self.fragment_shader = 0
+        self.compiling = False
         self.vertex = vertex
         self.fragment = fragment
         self.variable_specs = variable_specs
@@ -452,7 +467,17 @@ cdef class Program:
         self.binary_retrievable = True
 
     def __dealloc__(self):
-        glDeleteProgram(self.program)
+        if self.vertex_shader:
+            glDeleteShader(self.vertex_shader)
+            self.vertex_shader = 0
+
+        if self.fragment_shader:
+            glDeleteShader(self.fragment_shader)
+            self.fragment_shader = 0
+
+        if self.program:
+            glDeleteProgram(self.program)
+            self.program = 0
 
     def find_variables(self, source, fragment=False):
 
@@ -592,27 +617,32 @@ cdef class Program:
                 "Shader %s needs %d texture units, but this system provides %d." % (
                     "+".join(self.name), samplers, max_samplers))
 
-    cdef GLuint load_shader(self, GLenum shader_type, source) except 0:
+    cdef GLuint _create_shader(self, GLenum shader_type, source) except 0:
         """
-        This loads a shader into the GPU, and returns the number.
+        Creates and submits a shader for compilation without querying status.
         """
 
-        original_source = source
-
-        source = source.encode("utf-8")
+        encoded = source.encode("utf-8")
 
         cdef GLuint shader
-        cdef GLchar *source_ptr = <char *> source
+        cdef GLchar *source_ptr = <char *> encoded
         cdef GLint length
-        cdef GLint status
-
-        cdef char error[1024]
 
         shader = glCreateShader(shader_type)
-        length = len(source)
+        length = len(encoded)
 
         glShaderSource(shader, 1, <const GLchar * const *> &source_ptr, &length)
         glCompileShader(shader)
+
+        return shader
+
+    cdef void _check_shader_status(self, GLuint shader, source) except *:
+        """
+        Queries GL_COMPILE_STATUS for `shader` and raises ShaderError on failure.
+        """
+
+        cdef GLint status
+        cdef char error[1024]
 
         glGetShaderiv(shader, GL_COMPILE_STATUS, &status)
 
@@ -622,60 +652,185 @@ cdef class Program:
 
             renpy.display.log.write("Error compiling shader %s: %r", self.name, <object> error)
 
-            for i, l in enumerate(original_source.splitlines()):
-                renpy.display.log.write("% 3d %s" % (i+1 , l))
+            for i, l in enumerate(source.splitlines()):
+                renpy.display.log.write("% 3d %s" % (i + 1, l))
 
             raise ShaderError((<object> error).decode("latin-1"))
 
+    cdef GLuint load_shader(self, GLenum shader_type, source) except 0:
+        """
+        This loads a shader into the GPU, and returns the number.
+        """
+
+        cdef GLuint shader = self._create_shader(shader_type, source)
+
+        try:
+            self._check_shader_status(shader, source)
+        except Exception:
+            glDeleteShader(shader)
+            raise
+
         return shader
+
+    def start_load(self):
+        """
+        Kicks off shader compilation and program linking without blocking on status.
+        """
+
+        cdef GLuint vertex = 0
+        cdef GLuint fragment = 0
+        cdef GLuint program = 0
+
+        try:
+            vertex = self._create_shader(GL_VERTEX_SHADER, self.vertex)
+            fragment = self._create_shader(GL_FRAGMENT_SHADER, self.fragment)
+
+            program = glCreateProgram()
+            glAttachShader(program, vertex)
+            glAttachShader(program, fragment)
+
+            if self.binary_retrievable and glProgramParameteri != NULL:
+                glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE)
+
+            glLinkProgram(program)
+        except Exception:
+            if vertex:
+                glDeleteShader(vertex)
+            if fragment:
+                glDeleteShader(fragment)
+            if program:
+                glDeleteProgram(program)
+            raise
+
+        self.vertex_shader = vertex
+        self.fragment_shader = fragment
+        self.program = program
+        self.compiling = True
+
+    def is_ready(self):
+        """
+        Returns True if an in-flight asynchronous link has completed (or none is active).
+        """
+
+        cdef GLint status = 0
+
+        if not self.compiling or not self.program:
+            return True
+
+        glGetProgramiv(self.program, GL_COMPLETION_STATUS_KHR, &status)
+        return bool(status != GL_FALSE)
+
+    def finish_load(self):
+        """
+        Validates compile/link status, detaches shaders, and reflects program variables.
+        """
+
+        cdef GLuint vertex
+        cdef GLuint fragment
+        cdef GLuint program
+        cdef GLint status = GL_FALSE
+        cdef char error[1024]
+        cdef bint ok = False
+
+        if not self.compiling:
+            return
+
+        self.compiling = False
+        vertex = self.vertex_shader
+        fragment = self.fragment_shader
+        program = self.program
+        self.vertex_shader = 0
+        self.fragment_shader = 0
+
+        try:
+            if vertex:
+                self._check_shader_status(vertex, self.vertex)
+            if fragment:
+                self._check_shader_status(fragment, self.fragment)
+
+            glGetProgramiv(program, GL_LINK_STATUS, &status)
+
+            if status == GL_FALSE:
+                glGetProgramInfoLog(program, 1024, NULL, error)
+
+                renpy.display.log.write("Error linking shader %s: %r", self.name, <object> error)
+
+                renpy.display.log.write("Vertex shader:")
+                for i, l in enumerate(self.vertex.splitlines()):
+                    renpy.display.log.write("% 3d %s" % (i + 1, l))
+
+                renpy.display.log.write("Fragment shader:")
+                for i, l in enumerate(self.fragment.splitlines()):
+                    renpy.display.log.write("% 3d %s" % (i + 1, l))
+
+                raise ShaderError(repr((<object> error)))
+
+            self.find_program_variables()
+            ok = True
+        finally:
+            if vertex:
+                glDeleteShader(vertex)
+            if fragment:
+                glDeleteShader(fragment)
+            if not ok and program:
+                glDeleteProgram(program)
+                self.program = 0
 
     def load(self):
         """
         This loads the program into the GPU.
         """
 
-        cdef GLuint fragment
-        cdef GLuint vertex
-        cdef GLuint program
+        cdef GLuint fragment = 0
+        cdef GLuint vertex = 0
+        cdef GLuint program = 0
         cdef GLint status
         cdef char[1024] error
+        cdef bint ok = False
 
-        vertex = self.load_shader(GL_VERTEX_SHADER, self.vertex)
-        fragment = self.load_shader(GL_FRAGMENT_SHADER, self.fragment)
+        try:
+            vertex = self.load_shader(GL_VERTEX_SHADER, self.vertex)
+            fragment = self.load_shader(GL_FRAGMENT_SHADER, self.fragment)
 
-        program = glCreateProgram()
-        glAttachShader(program, vertex)
-        glAttachShader(program, fragment)
+            program = glCreateProgram()
+            glAttachShader(program, vertex)
+            glAttachShader(program, fragment)
 
-        if self.binary_retrievable and glProgramParameteri != NULL:
-            glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE)
+            if self.binary_retrievable and glProgramParameteri != NULL:
+                glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE)
 
-        glLinkProgram(program)
+            glLinkProgram(program)
 
-        glGetProgramiv(program, GL_LINK_STATUS, &status)
+            glGetProgramiv(program, GL_LINK_STATUS, &status)
 
-        if status == GL_FALSE:
+            if status == GL_FALSE:
 
-            glGetProgramInfoLog(program, 1024, NULL, error)
+                glGetProgramInfoLog(program, 1024, NULL, error)
 
-            renpy.display.log.write("Error linking shader %s: %r", self.name, <object> error)
+                renpy.display.log.write("Error linking shader %s: %r", self.name, <object> error)
 
-            renpy.display.log.write("Vertex shader:")
-            for i, l in enumerate(self.vertex.splitlines()):
-                renpy.display.log.write("% 3d %s" % (i+1 , l))
+                renpy.display.log.write("Vertex shader:")
+                for i, l in enumerate(self.vertex.splitlines()):
+                    renpy.display.log.write("% 3d %s" % (i+1 , l))
 
-            renpy.display.log.write("Fragment shader:")
+                renpy.display.log.write("Fragment shader:")
 
-            for i, l in enumerate(self.fragment.splitlines()):
-                renpy.display.log.write("% 3d %s" % (i+1 , l))
+                for i, l in enumerate(self.fragment.splitlines()):
+                    renpy.display.log.write("% 3d %s" % (i+1 , l))
 
-            raise ShaderError(repr((<object> error)))
+                raise ShaderError(repr((<object> error)))
 
-        glDeleteShader(vertex)
-        glDeleteShader(fragment)
-
-        self.program = program
-        self.find_program_variables()
+            self.program = program
+            self.find_program_variables()
+            ok = True
+        finally:
+            if vertex:
+                glDeleteShader(vertex)
+            if fragment:
+                glDeleteShader(fragment)
+            if not ok and program:
+                glDeleteProgram(program)
+                self.program = 0
 
     cpdef void draw(self, GL2DrawingContext context, GL2Model model, Mesh mesh):
 

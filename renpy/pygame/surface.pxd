@@ -64,3 +64,12 @@ cdef class Surface:
 
     # True when the image this was decoded from has no alpha, so premultiplying it changes nothing.
     cdef public bint opaque
+
+
+cdef class RG8Image:
+    cdef public int width
+    cdef public int height
+    cdef unsigned char *pixels
+    cdef public bint opaque
+
+    cdef void take_pixels(self, int width, int height, unsigned char *pixels)

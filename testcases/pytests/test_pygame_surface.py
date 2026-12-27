@@ -389,3 +389,83 @@ def test_blit_returns_drawn_rect(dest_size, source_size, dest, area, clip, expec
         for px in range(x, x + w)
         for py in range(y, y + h)
     }
+
+
+def _reference_bounding_rect(surface, min_alpha=1):
+    w, h = surface.get_size()
+    if w == 0 or h == 0 or surface.get_masks()[3] == 0 or min_alpha <= 0:
+        return (0, 0, w, h)
+    minx, miny, maxx, maxy = w, h, -1, -1
+    for y in range(h):
+        for x in range(w):
+            if surface.get_at((x, y))[3] >= min_alpha:
+                minx = min(minx, x)
+                miny = min(miny, y)
+                maxx = max(maxx, x)
+                maxy = max(maxy, y)
+    if maxx < minx:
+        return (0, 0, 0, 0)
+    return (minx, miny, maxx - minx + 1, maxy - miny + 1)
+
+
+@pytest.mark.parametrize("w, h", [(0, 0), (1, 1), (1, 7), (7, 1), (8, 5), (9, 6), (17, 13)])
+def test_get_bounding_rect_matches_reference(w, h):
+    """Inward edge-scanning get_bounding_rect matches brute-force scan across sizes, alignment, and min_alpha."""
+    surface = pygame.Surface((w, h), pygame.SRCALPHA, 32)
+    surface.fill((0, 0, 0, 0))
+    for min_alpha in (0, 1, 2, 128, 255):
+        assert tuple(surface.get_bounding_rect(min_alpha)) == _reference_bounding_rect(surface, min_alpha)
+
+    if w == 0 or h == 0:
+        return
+
+    # Single pixel at various positions, corners, and full-cover corners.
+    points = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, h // 2)]
+    for px, py in points:
+        surface.fill((0, 0, 0, 0))
+        surface.set_at((px, py), (10, 20, 30, 1))
+        for min_alpha in (1, 2):
+            assert tuple(surface.get_bounding_rect(min_alpha)) == _reference_bounding_rect(surface, min_alpha)
+
+    # Corner fast path with exact min_alpha boundary.
+    surface.fill((0, 0, 0, 0))
+    surface.set_at((0, 0), (1, 2, 3, 128))
+    surface.set_at((w - 1, h - 1), (1, 2, 3, 128))
+    for min_alpha in (1, 128, 129, 255):
+        assert tuple(surface.get_bounding_rect(min_alpha)) == _reference_bounding_rect(surface, min_alpha)
+
+    # Interior pixels wider than the top/bottom rows.
+    surface.fill((0, 0, 0, 0))
+    surface.set_at((w // 2, 0), (1, 2, 3, 200))
+    surface.set_at((w // 2, h - 1), (1, 2, 3, 200))
+    if h >= 3 and w >= 3:
+        surface.set_at((0, h // 2), (1, 2, 3, 50))
+        surface.set_at((w - 1, h // 2), (1, 2, 3, 255))
+    for min_alpha in (1, 50, 51, 200, 255):
+        assert tuple(surface.get_bounding_rect(min_alpha)) == _reference_bounding_rect(surface, min_alpha)
+
+
+@pytest.mark.parametrize("x_off", [0, 1, 2, 3])
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 7, 11])
+def test_get_bounding_rect_pitched_subsurfaces(x_off, width):
+    """Pitched subsurfaces with odd x-offsets ignore opaque parent border pixels."""
+    parent = pygame.Surface((20, 9), pygame.SRCALPHA, 32)
+    parent.fill((255, 0, 0, 255))
+    sub = parent.subsurface((x_off, 1, width, 5))
+    sub.fill((0, 0, 0, 0))
+    assert tuple(sub.get_bounding_rect()) == (0, 0, 0, 0)
+
+    sub.set_at((width - 1, 2), (10, 20, 30, 1))
+    assert tuple(sub.get_bounding_rect(1)) == (width - 1, 2, 1, 1)
+    assert tuple(sub.get_bounding_rect(2)) == (0, 0, 0, 0)
+
+    sub.set_at((0, 4), (10, 20, 30, 255))
+    assert tuple(sub.get_bounding_rect(1)) == (0, 2, width, 3)
+    assert tuple(sub.get_bounding_rect(255)) == (0, 4, 1, 1)
+
+
+def test_get_bounding_rect_no_alpha_mask():
+    """A surface without an alpha mask returns its full bounds (or empty when promoted to zero-alpha RGBA32)."""
+    noalpha = pygame.Surface((6, 4), 0, 32, (0x000000FF, 0x0000FF00, 0x00FF0000, 0))
+    expected = (0, 0, 6, 4) if noalpha.get_masks()[3] == 0 else (0, 0, 0, 0)
+    assert tuple(noalpha.get_bounding_rect(1)) == expected

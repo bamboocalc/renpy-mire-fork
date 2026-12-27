@@ -1257,8 +1257,8 @@ log_gl_extensions = False
 # Should GL shaders be logged to log.txt
 log_gl_shaders = False
 
-# Should GL shader program binaries be cached?
-gl_program_cache = False
+# Should GL shader program binaries be cached? None enables it on desktop only.
+gl_program_cache = None
 
 # Optional cap on the driver's anisotropic texture filtering level.
 gl_max_anisotropy = None
@@ -1911,6 +1911,9 @@ def post_init():
 
     if renpy.config.raise_image_load_exceptions is None:
         renpy.config.raise_image_load_exceptions = renpy.config.developer
+
+    if renpy.config.gl_program_cache is None:
+        renpy.config.gl_program_cache = not (renpy.mobile or renpy.emscripten)
 
     renpy.display.im.thread_local.raise_image_load_exceptions = bool(renpy.config.raise_image_load_exceptions)
 

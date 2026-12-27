@@ -281,6 +281,9 @@ name_blacklist = {
     "renpy.gl2.assimp.cache_generation",
     "renpy.gl2.assimp.cache_lock",
     "renpy.gl2.assimp._late_rendered",
+    "renpy.gl2.assimp._pending_shader_parents",
+    "renpy.gl2.assimp._settled_renders",
+    "renpy.gl2.assimp._settled_casters",
     "renpy.gl2.assimp.__pyx_unpickle_Enum",  # Cython's generated memoryview helper has no reload state.
     "renpy.gl2.gl2mesh.dead_buffers",
     "renpy.gl2.canvas.__pyx_unpickle_Enum",
@@ -683,7 +686,12 @@ def reload_all():
     returned.
     """
 
+    import gc
+
     import renpy
+
+    if hasattr(gc, "unfreeze"):
+        gc.unfreeze()
 
     # Quit audio.
     renpy.audio.audio.quit()

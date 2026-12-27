@@ -181,6 +181,170 @@ def test_explicit_memory_clear_removes_predicted_and_retained_models(model_cache
     assert not model_cache
 
 
+def test_static_gltf_model_settled_render_cache_and_invalidation(model_cache, mocker):
+    """Static settled GLTFModel caches child mesh Renders across camera frames and invalidates on cache clears/kill."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    mocker.patch.object(assimp, "new_predicted", set())
+    render_tex = mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
+    mocker.patch.object(renpy.display.im.cache, "get_textures")
+
+    mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    mi = assimp.MeshInfo.__new__(assimp.MeshInfo)
+    mi.mesh = mesh
+    mi.uniforms = {}
+    mi.texture_uniforms = {}
+    mi.material_index = 0
+    mi.twosided = False
+    mi.deformation = None
+    data = assimp.ModelData()
+    data.filename = "static_cache.glb"
+    data.mesh_info = [mi]
+    data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)]
+    model = assimp.GLTFModel("static_cache.glb", shader="renpy.texture")
+    model_cache[model.cache_key] = data
+
+    rv1 = model.render(0, 0, 0.0, 0.0)
+    calls_after_first = render_tex.call_count
+    assert calls_after_first >= 1
+    rv2 = model.render(0, 0, 0.1, 0.1)
+    assert rv2.children[0][0] is rv1.children[0][0]
+    assert render_tex.call_count == calls_after_first
+    assert id(rv1.children[0][0]) in assimp._settled_casters
+
+    # Killing the cached child Render invalidates the cache.
+    rv1.children[0][0].killed = True
+    rv3 = model.render(0, 0, 0.2, 0.2)
+    assert rv3.children[0][0] is not rv1.children[0][0]
+    assert render_tex.call_count == calls_after_first * 2
+
+    # render.free_memory() clears settled caches cleanly.
+    mocker.patch.object(renpy.display, "interface", SimpleNamespace(surftree=None))
+    renpy.display.render.free_memory()
+    assert model not in assimp._settled_renders
+    assert not assimp._settled_casters
+
+
+def test_static_gltf_model_settled_cache_tracks_im_cache_and_child_kills(model_cache, mocker):
+    """Settled cache refreshes im_cache.shown/ce.time after tick() and invalidates on eviction or child Render kill."""
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    im_cache = renpy.display.im.cache
+    tex = renpy.display.im.UnoptimizedTexture("settled_tex.png")
+    fake_tex = object()
+    ce = renpy.display.im.CacheEntry(tex, SimpleNamespace(get_size=lambda: (4, 4)), (0, 0, 4, 4))
+    ce.surf = None
+    ce.texture = fake_tex
+    ce.time = im_cache.time
+
+    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.dict(im_cache.cache, {tex: ce}, clear=False)
+    mocker.patch.object(im_cache, "get_textures")
+    child_render = Render(1, 1)
+    uniform_render = Render(1, 1)
+
+    def _fake_render_tex(d, w, h, st, at):
+        return uniform_render if d is tex else child_render
+
+    render_tex = mocker.patch.object(renpy.display.im, "render_for_texture", side_effect=_fake_render_tex)
+
+    mesh = Mesh3.rectangle(-1, -1, 1, 1)
+    mi = assimp.MeshInfo.__new__(assimp.MeshInfo)
+    mi.mesh = mesh
+    mi.uniforms = {}
+    mi.texture_uniforms = {"u_tex_diffuse": tex}
+    mi.material_index = 0
+    mi.twosided = False
+    mi.deformation = None
+    data = assimp.ModelData()
+    data.filename = "static_tex_cache.glb"
+    data.mesh_info = [mi]
+    data.blit_info = [SimpleNamespace(mesh_info=mi, reverse=IDENTITY, forward=IDENTITY, node_index=-1)]
+    model = assimp.GLTFModel("static_tex_cache.glb", shader="renpy.texture")
+    model_cache[model.cache_key] = data
+
+    rv1 = model.render(0, 0, 0.0, 0.0)
+    calls_first = render_tex.call_count
+    assert calls_first >= 1
+
+    # After im_cache.tick(), cache hit refreshes ce.time and marks tex in shown.
+    im_cache.tick()
+    assert tex not in im_cache.shown
+    old_time = ce.time
+    rv2 = model.render(0, 0, 0.1, 0.1)
+    assert rv2.children[0][0] is rv1.children[0][0]
+    assert render_tex.call_count == calls_first
+    assert tex in im_cache.shown
+    assert ce.time == im_cache.time
+    assert ce.time > old_time
+
+    # Killing a child/uniform Render inside cr.uniforms invalidates the settled cache.
+    uniform_render.killed = True
+    rv3 = model.render(0, 0, 0.2, 0.2)
+    assert rv3.children[0][0] is not rv1.children[0][0]
+    assert render_tex.call_count == calls_first * 2
+
+    # Evicting the texture entry without bumping clear_generation invalidates the settled cache.
+    uniform_render.killed = False
+    clear_gen_before = im_cache.clear_generation
+    im_cache.kill(ce)
+    assert im_cache.clear_generation == clear_gen_before
+    rv4 = model.render(0, 0, 0.3, 0.3)
+    assert rv4.children[0][0] is not rv3.children[0][0]
+    assert render_tex.call_count == calls_first * 3
+    assert model not in assimp._settled_renders
+
+
+def test_deform_geometry_reuses_persistent_mesh_and_keeps_triangle_version_static(deform_model):
+    """Passing out=reuses the same Mesh3, keeps triangle_version==1, bumps point/attribute versions, and updates bounds."""
+    source = deform_model().load().mesh_info[0].deformation
+    bones_a = (IDENTITY, renpy.display.matrix.Matrix.offset(0.4, 0, 0))
+    bones_b = (IDENTITY, renpy.display.matrix.Matrix.offset(0.8, 0, 0))
+
+    mesh_a = assimp._deform_geometry(source, (0, 0), bones_a)
+    assert mesh_a.point_version == 1
+    assert mesh_a.attribute_version == 1
+    assert mesh_a.triangle_version == 1
+
+    mesh_b = assimp._deform_geometry(source, (1, 0), bones_b, mesh_a)
+    assert mesh_b is mesh_a
+    assert mesh_b.point_version == 2
+    assert mesh_b.attribute_version == 2
+    assert mesh_b.triangle_version == 1
+    assert [p[0] for p in mesh_b.get_points()] == pytest.approx([0, 1.6, 1.6, 0])
+    assert mesh_b.bounds == pytest.approx((0, -0.4, 0, 1.6, 0.4, 0))
+
+
+def test_gltf_scene_predicts_opaque_shadow_shaders(mocker):
+    """GLTFScene.predict_shaders predicts both shadow_opaque and shadow_opaque_radial when shadows are enabled."""
+    predicted = []
+    mocker.patch.object(renpy.gl2.gl2shadercache, "predict_shader", side_effect=predicted.append)
+    scene = assimp.GLTFScene(renpy.display.layout.Null(), shadows=True)
+    scene.predict_shaders(())
+    assert ("renpy.gltf.shadow",) in predicted
+    assert ("renpy.gltf.shadow_opaque",) in predicted
+    assert ("renpy.gltf.shadow_opaque_radial",) in predicted
+
+
+def test_reload_all_unfreezes_gc(mocker):
+    """reload_all calls gc.unfreeze() before shutting down subsystems or resetting store modules."""
+    import gc
+
+    if not hasattr(gc, "unfreeze"):
+        pytest.skip("gc.unfreeze not available")
+
+    class _Stop(BaseException):
+        pass
+
+    unfreeze = mocker.patch.object(gc, "unfreeze")
+    mocker.patch.object(renpy.audio.audio, "quit", side_effect=_Stop)
+
+    with pytest.raises(_Stop):
+        renpy.reload_all()
+
+    unfreeze.assert_called_once()
+
+
 @pytest.mark.parametrize("second_request", ["load", "clear"])
 def test_import_serializes_duplicate_requests_and_memory_clear(model_cache, mocker, second_request):
     """Concurrent imports of the same key publish once, and free_memory waits before completing."""
@@ -1789,3 +1953,86 @@ def test_recovering_free_memory_skips_progressive_clay_flash(model_cache, mocker
     get_textures.assert_called_once()
     assert model not in assimp._recovery_sync
     assert "renpy.gltf.reveal" not in rendered.children[0][0].shaders
+
+
+def test_glb_material_import_reads_file_once_and_clears_raw_data(standard_model, mocker):
+    """PBR/scene GLB imports with embedded extension images read the GLB from disk/archive once and release raw_data."""
+    def edit(document):
+        png = base64.b64decode(document["images"][0]["uri"].partition(",")[2])
+        buffer = document["buffers"][0]
+        data = base64.b64decode(buffer["uri"].partition(",")[2])
+        data += b"\0" * (-len(data) % 4)
+        document["bufferViews"].append({"buffer": 0, "byteOffset": len(data), "byteLength": len(png)})
+        data += png + b"\0" * (-len(png) % 4)
+        document["images"].append({"bufferView": len(document["bufferViews"]) - 1, "mimeType": "image/png"})
+        document["textures"].append({"source": len(document["images"]) - 1})
+        buffer["uri"] = "data:application/octet-stream;base64," + base64.b64encode(data).decode()
+        buffer["byteLength"] = len(data)
+        count = len(document["textures"])
+        document["extensionsUsed"].append("KHR_materials_specular")
+        document["materials"][0]["extensions"] = {
+            "KHR_materials_specular": {"specularTexture": {"index": count - 1}}
+        }
+
+    model = standard_model(edit, glb=True, scene=True, shader="renpy.gltf.pbr")
+    orig_load = renpy.loader.load
+    reads = []
+
+    def counting_load(fn, *args, **kwargs):
+        if fn == model.filename:
+            reads.append(fn)
+        return orig_load(fn, *args, **kwargs)
+
+    mocker.patch.object(renpy.loader, "load", side_effect=counting_load)
+    model.load()
+
+    assert len(reads) == 1
+    assert assimp._thread_loader.loader.raw_data is None
+
+
+def test_async_load_models_enqueues_deferred_pbr_variants_and_static_meshes(model_cache, mocker):
+    """When a PBR model finishes async loading, deferred material shader variants and static Mesh3s are queued."""
+    from renpy.gl2.gl2mesh import SOLID_LAYOUT
+    from renpy.gl2.gl2mesh3 import Mesh3
+
+    mesh = Mesh3(SOLID_LAYOUT, 64, 32)
+    mesh.set_geometry_data([0.0] * (64 * 3))
+    mesh.set_triangle_data([0, 1, 2] * 32)
+    class _FakeMeshInfo:
+        def __init__(self, mesh):
+            self.mesh = mesh
+            self.deformation = None
+            self.material_index = 0
+            self.uniforms = {"u_material_clearcoat_factor": 1.0}
+            self.texture_uniforms = {}
+
+    mi = _FakeMeshInfo(mesh)
+    data = assimp.ModelData()
+    data.filename = "deferred_pbr.glb"
+    data.mesh_info = [mi]
+    data.blit_info = []
+
+    model = assimp.GLTFModel("deferred_pbr.glb", shader="renpy.gltf.pbr")
+    mocker.patch.object(model, "load", return_value=data)
+    mocker.patch.object(model, "_prepared", return_value=({}, {mi: {}}, {}, ()))
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+
+    enqueued_shaders = []
+    queued_meshes = []
+    mocker.patch.object(renpy.gl2.gl2shadercache, "predict_shader")
+    mocker.patch.object(
+        renpy.gl2.gl2shadercache, "enqueue_predicted_shader", side_effect=lambda c: enqueued_shaders.append(c)
+    )
+    mocker.patch.object(
+        renpy.display, "draw", SimpleNamespace(texture_loader=SimpleNamespace(queue_mesh=queued_meshes.append))
+    )
+
+    # First prediction before data is cached records parent shaders.
+    model.predict_shaders(("renpy.gltf.output",))
+    assert model in assimp._pending_shader_parents
+
+    assimp._async_load_models([model], model.cache_key)
+
+    assert model not in assimp._pending_shader_parents
+    assert any("renpy.gltf.clearcoat" in combo and "renpy.gltf.output" in combo for combo in enqueued_shaders)
+    assert queued_meshes == [mesh]

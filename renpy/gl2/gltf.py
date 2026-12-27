@@ -66,6 +66,7 @@ class ShadowCache:
         self.limit = max(0, int(limit))
         self.entries = collections.OrderedDict()
         self.owners = weakref.WeakKeyDictionary()
+        self.caster_signatures = {}
         self.bytes = 0
         self.epoch = 0
         self.hits = self.misses = self.evictions = 0
@@ -85,6 +86,7 @@ class ShadowCache:
 
     def clear(self):
         self.entries.clear()
+        self.caster_signatures.clear()
         self.bytes = 0
         self.epoch += 1
 
@@ -129,6 +131,67 @@ def matrix_values(matrix):
     """Exact components avoid Matrix's approximate equality hiding a small caster movement."""
     return (matrix.xdx, matrix.xdy, matrix.xdz, matrix.xdw, matrix.ydx, matrix.ydy, matrix.ydz, matrix.ydw,
         matrix.zdx, matrix.zdy, matrix.zdz, matrix.zdw, matrix.wdx, matrix.wdy, matrix.wdz, matrix.wdw)
+
+
+_IMMUTABLE_SAMPLER_TYPES = (int, float, bool, str, type(None))
+
+
+def _is_immutable_sampler(value):
+    if type(value) in _IMMUTABLE_SAMPLER_TYPES:
+        return True
+    if type(value) is tuple:
+        return all(_is_immutable_sampler(i) for i in value)
+    return False
+
+
+def _shadow_signature_cached(record, transmission, cache, *, colored=False):
+    if cache is None:
+        return shadow_signature(record, transmission, colored=colored)
+    source, world, _view, _projection, uniforms, properties = record
+    settled = renpy.gl2.assimp._settled_casters.get(id(source))
+    if settled is None:
+        return shadow_signature(record, transmission, colored=colored)
+    mesh = source.mesh
+    model_ref, mesh_ref, base_uniforms, base_props = settled
+    if model_ref() is None or mesh_ref() is not mesh or not (mesh.point_version and mesh.attribute_version and mesh.triangle_version):
+        return shadow_signature(record, transmission, colored=colored)
+    if uniforms is not base_uniforms:
+        if any(k in uniforms and uniforms[k] is not v for k, v in base_uniforms.items()):
+            return shadow_signature(record, transmission, colored=colored)
+        for k in uniforms:
+            if k not in base_uniforms and k.startswith(("u_material_", "u_color_base", "u_tex_")):
+                return shadow_signature(record, transmission, colored=colored)
+    if properties is not base_props:
+        if any(k in properties and properties[k] is not v for k, v in base_props.items()):
+            return shadow_signature(record, transmission, colored=colored)
+        extra_samplers = tuple(
+            (k, properties[k])
+            for k in sorted(properties)
+            if k not in base_props and k.startswith(("texture_wrap", "texture_scaling"))
+        )
+        if any(not _is_immutable_sampler(v) for _k, v in extra_samplers):
+            return shadow_signature(record, transmission, colored=colored)
+    else:
+        extra_samplers = ()
+    key = (id(source), bool(transmission), bool(colored))
+    stamp = (
+        mesh_ref,
+        mesh.point_version,
+        mesh.attribute_version,
+        mesh.triangle_version,
+        mesh.points,
+        mesh.triangles,
+        matrix_values(world),
+        extra_samplers,
+    )
+    cached = cache.caster_signatures.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    sig = shadow_signature(record, transmission, colored=colored)
+    if len(cache.caster_signatures) >= 4096:
+        cache.caster_signatures.clear()
+    cache.caster_signatures[key] = (stamp, sig)
+    return sig
 
 
 def shadow_signature(record, transmission, *, colored=False):
@@ -761,16 +824,28 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
             shadow = Render(0, 0)
             shadow.mesh = source.mesh
             shadow.reverse, shadow.forward = world, world.inverse()
-            shadow.add_shader("renpy.gltf.shadow")
-            for name, value in uniforms.items():
-                shadow.add_uniform(name, value)
-            shadow.add_uniform("u_gltf_shadow_matrix", matrix)
-            shadow.add_uniform("u_gltf_shadow_origin", tuple(position) + (far,))
-            shadow.add_uniform("u_gltf_shadow_radial", float(radial))
-            shadow.add_uniform("u_gltf_transmission_enabled", float(transmission))
-            for name, value in properties.items():
-                if name.startswith(("texture_wrap", "texture_scaling")):
-                    shadow.add_property(name, value)
+            opaque_caster = (
+                uniforms.get("u_material_gltf_alphamode", 0.0) < 0.5
+                and not (transmission and uniforms.get("u_material_transmission_factor", 0.0) > 0.0)
+            )
+            if opaque_caster and not radial:
+                shadow.add_shader("renpy.gltf.shadow_opaque")
+                shadow.add_uniform("u_gltf_shadow_matrix", matrix)
+            elif opaque_caster and radial:
+                shadow.add_shader("renpy.gltf.shadow_opaque_radial")
+                shadow.add_uniform("u_gltf_shadow_matrix", matrix)
+                shadow.add_uniform("u_gltf_shadow_origin", tuple(position) + (far,))
+            else:
+                shadow.add_shader("renpy.gltf.shadow")
+                for name, value in uniforms.items():
+                    shadow.add_uniform(name, value)
+                shadow.add_uniform("u_gltf_shadow_matrix", matrix)
+                shadow.add_uniform("u_gltf_shadow_origin", tuple(position) + (far,))
+                shadow.add_uniform("u_gltf_shadow_radial", float(radial))
+                shadow.add_uniform("u_gltf_transmission_enabled", float(transmission))
+                for name, value in properties.items():
+                    if name.startswith(("texture_wrap", "texture_scaling")):
+                        shadow.add_property(name, value)
             shadow.add_property("gltf_shadow_viewport", viewport)
             shadow.add_property("frustum_cull", True)
             shadow.add_property("cull_face", None)
@@ -796,7 +871,7 @@ def shadow_uniforms(meshes, lights, size, bias, meters_per_unit, enabled, transm
     owner = cache.owner(casters[0][0].mesh if casters else owner)
     prepared = []
     signatures = []
-    caster_keys = [(record, shadow_signature(record, transmission)) for record in casters]
+    caster_keys = [(record, _shadow_signature_cached(record, transmission, cache)) for record in casters]
     for job in jobs:
         matrix, position, far, radial = job
         visible = [(record, key) for record, key in caster_keys if record[0].mesh.is_visible(matrix * record[1])]
@@ -840,11 +915,11 @@ def glass_shadows(meshes, plan, opaque, meters_per_unit, cache=None, owner=None)
     casters = [record for record in meshes if "u_material_base_color_uv0" in record[4]
         and record[5].get("gltf_cast_shadows", True) and _casts_reveal_shadow(record[4]) and
         (record[4].get("u_material_gltf_alphamode", 0) >= 1.5 or record[4].get("u_material_transmission_factor", 0) > 0)]
-    keys = tuple(shadow_signature(record, True, colored=True) for record in casters)
+    keys = tuple(_shadow_signature_cached(record, True, cache, colored=True) for record in casters)
     signature = (tuple((matrix_values(m), tuple(p), f, r) for m, p, f, r in jobs), width, height,
         meters_per_unit, keys) if all(key is not None for key in keys) else None
     # Opaque geometry affects which glass layers survive even when its color is irrelevant.
-    opaque_keys = tuple(shadow_signature(record, True) for record in meshes
+    opaque_keys = tuple(_shadow_signature_cached(record, True, cache) for record in meshes
         if "u_material_base_color_uv0" in record[4] and record[5].get("gltf_cast_shadows", True)
         and record[4].get("u_material_gltf_alphamode", 0) < 1.5 and _casts_reveal_shadow(record[4]))
     signature = (signature, opaque_keys) if signature is not None and all(key is not None for key in opaque_keys) else None

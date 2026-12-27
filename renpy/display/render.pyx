@@ -130,6 +130,9 @@ def free_memory():
     # This can hang onto a render.
     renpy.display.interface.surftree = None
 
+    if hasattr(renpy, "gl2") and hasattr(renpy.gl2, "assimp"):
+        renpy.gl2.assimp.clear_settled_renders()
+
 
 def check_at_shutdown():
     """

@@ -200,6 +200,9 @@ cdef class GL2DrawingContext:
     # Has depth been enabled?
     cdef bint has_depth
 
+    # Opaque Mesh3 draws deferred within one depth-enabled scene for Early-Z sorting.
+    cdef list opaque_models
+
     # Blended draws shared by the contexts in one depth-enabled scene.
     cdef list transparent_models
 
@@ -224,6 +227,8 @@ cdef class GL2DrawingContext:
     cdef object draw_model(self, model)
 
     cdef void draw_mesh(self, model, Mesh mesh)
+
+    cdef void draw_opaque(self)
 
     cdef void draw_transparent(self)
 
