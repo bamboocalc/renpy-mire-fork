@@ -29,7 +29,7 @@ DEF GL_SAMPLE_ALPHA_TO_ONE = 0x809F
 
 from libc.stdlib cimport malloc, free
 from libc.math cimport roundf, floorf, log2f, fabsf
-from libc.stdint cimport uint64_t
+from libc.stdint cimport uint64_t, uintptr_t
 from renpy.pygame.sdl cimport *
 from renpy.uguu.gl cimport *
 import renpy.gl2.gl2functions
@@ -2614,7 +2614,7 @@ cdef class GL2DrawingContext:
         cdef float cx, cy, cz, wx, wy, wz, ww, px, py, pz, pw, ndc_z
         cdef Matrix vis_m
         cdef object ptex, shadow_vp
-        cdef long tex_key
+        cdef uint64_t tex_key
 
         # If a clip polygon is in place, clip the mesh with it.
         if had_clip_polygon:
@@ -2723,7 +2723,7 @@ cdef class GL2DrawingContext:
                 ptex = (<GL2Model>model).tex0
             if type(ptex) is Render:
                 ptex = (<Render>ptex).cached_texture
-            tex_key = (<GLTexture>ptex).number if isinstance(ptex, GLTexture) else id(ptex)
+            tex_key = <uint64_t>(<GLTexture>ptex).number if isinstance(ptex, GLTexture) else <uint64_t><uintptr_t><void *>ptex
 
             snapshot = _acquire_snapshot(self)
             self.opaque_models.append((
