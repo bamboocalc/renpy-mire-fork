@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -38,17 +38,38 @@ init python in distribute:
 
     zlib.Z_DEFAULT_COMPRESSION = 5
 
+    STORE_EXTENSIONS = frozenset({
+        ".rpa",
+        ".webm",
+        ".ogg",
+        ".opus",
+        ".flac",
+        ".mp3",
+        ".mp4",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".ktx2",
+        ".zip",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+    })
+
     class ZipFile(zipfile.ZipFile):
 
         def write_with_info(self, zinfo, filename):
 
             if zinfo.filename.endswith("/"):
-                data = b''
-            else:
-                with open(filename, "rb") as f:
-                    data = f.read()
+                self.writestr(zinfo, b"")
+                return
 
-            self.writestr(zinfo, data)
+            zinfo.file_size = os.path.getsize(filename)
+            force_zip64 = zinfo.file_size >= 2 * 1024 * 1024 * 1024
+            with open(filename, "rb") as src, self.open(zinfo, "w", force_zip64=force_zip64) as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
 
 
     class ZipPackage(object):
@@ -87,7 +108,10 @@ init python in distribute:
 
             zi = zipfile.ZipInfo(name)
             zi.date_time = self.get_date_time(path)
-            zi.compress_type = zipfile.ZIP_DEFLATED
+            if os.path.splitext(name)[1].lower() in STORE_EXTENSIONS:
+                zi.compress_type = zipfile.ZIP_STORED
+            else:
+                zi.compress_type = zipfile.ZIP_DEFLATED
             zi.create_system = 3
 
             if xbit:

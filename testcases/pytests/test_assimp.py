@@ -44,8 +44,15 @@ def model_cache(mocker):
     """Isolate imported models and prediction without starting the interaction loop."""
     cache = collections.OrderedDict()
     mocker.patch.object(assimp, "cache", cache)
-    mocker.patch.object(assimp, "predicted", set())
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "predicted", {})
+    mocker.patch.object(assimp, "new_predicted", {})
+    mocker.patch.object(assimp, "_async_loading", set())
+    mocker.patch.object(assimp, "_async_ordered_keys", set())
+    mocker.patch.object(assimp, "_predict_generation", 0)
+    mocker.patch.object(assimp, "_preload_order", None)
+    mocker.patch.object(assimp, "_preload_cursor", 0)
+    mocker.patch.object(assimp, "_preload_key", None)
+    mocker.patch.object(assimp, "_preload_flushing", False)
     mocker.patch.object(renpy.config, "gltf_model_cache_size_mb", 0)
     return cache
 
@@ -99,7 +106,7 @@ def test_zero_budget_preserves_existing_eviction_policy(model_cache, mocker):
     active = assimp.GLTFModel("active.glb", shader="renpy.texture")
     model_cache[old] = SimpleNamespace(memory_size=1)
     model_cache[active.cache_key] = SimpleNamespace(memory_size=1)
-    assimp.predicted.add(active)
+    assimp.predicted[active] = None
     assimp.preload()
     assert list(model_cache) == [active.cache_key]
 
@@ -124,7 +131,7 @@ def test_predicted_models_do_not_consume_the_inactive_budget(model_cache, mocker
     active = assimp.GLTFModel("active.glb", shader="renpy.texture")
     model_cache[inactive] = SimpleNamespace(memory_size=3 * 1024 * 1024)
     model_cache[active.cache_key] = SimpleNamespace(memory_size=8 * 1024 * 1024)
-    assimp.predicted.add(active)
+    assimp.predicted[active] = None
     mocker.patch.object(assimp.GLTFModel, "_prepared", return_value=({}, {}, {}, []))
     mocker.patch.object(renpy.config, "gltf_model_cache_size_mb", 4)
     assimp.preload()
@@ -140,7 +147,7 @@ def test_instances_sharing_an_import_each_preload_their_textures(model_cache, mo
     preload = mocker.patch.object(renpy.display.im.cache, "preload_image")
     models = [assimp.GLTFModel("room.glb", shader="renpy.texture", u_tex_diffuse=renpy.display.im.Null(color))
         for color in ("#f00", "#0f0")]
-    assimp.predicted.update(models)
+    assimp.predicted.update(dict.fromkeys(models))
     assimp.preload()
     loader.load.assert_called_once()
     assert {call.args[0] for call in preload.call_args_list} == {m.texture_uniforms["u_tex_diffuse"] for m in models}
@@ -159,10 +166,10 @@ def test_repeated_prediction_then_departure_releases_model(model_cache, mocker):
     """An identical prediction pass must still discard its accumulator before the next room."""
     model = assimp.GLTFModel("departed.glb", shader="renpy.texture")
     model_cache[model.cache_key] = SimpleNamespace(memory_size=1)
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.im.cache, "start_prediction")
     for _ in range(2):
-        assimp.new_predicted.add(model)
+        assimp.new_predicted[model] = None
         assimp.finish_predict()
     assimp.finish_predict()
     assimp.preload()
@@ -175,7 +182,7 @@ def test_explicit_memory_clear_removes_predicted_and_retained_models(model_cache
     active = assimp.GLTFModel("active.glb", shader="renpy.texture")
     model_cache[inactive] = SimpleNamespace(memory_size=1)
     model_cache[active.cache_key] = SimpleNamespace(memory_size=1)
-    assimp.predicted.add(active)
+    assimp.predicted[active] = None
     mocker.patch.object(renpy.config, "gltf_model_cache_size_mb", 4)
     assimp.free_memory()
     assert not model_cache
@@ -185,7 +192,7 @@ def test_static_gltf_model_settled_render_cache_and_invalidation(model_cache, mo
     """Static settled GLTFModel caches child mesh Renders across camera frames and invalidates on cache clears/kill."""
     from renpy.gl2.gl2mesh3 import Mesh3
 
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     render_tex = mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
     mocker.patch.object(renpy.display.im.cache, "get_textures")
 
@@ -237,7 +244,7 @@ def test_static_gltf_model_settled_cache_tracks_im_cache_and_child_kills(model_c
     ce.texture = fake_tex
     ce.time = im_cache.time
 
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.dict(im_cache.cache, {tex: ce}, clear=False)
     mocker.patch.object(im_cache, "get_textures")
     child_render = Render(1, 1)
@@ -405,7 +412,7 @@ def test_preload_imports_distinct_models_concurrently(model_cache, material_mode
             entered.wait()
         return Path(filename).is_file()
 
-    assimp.predicted.update(models)
+    assimp.predicted.update(dict.fromkeys(models))
     mocker.patch.object(renpy.loader, "loadable", side_effect=loadable)
     with ThreadPoolExecutor(max_workers=2) as pool:
         mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
@@ -441,7 +448,7 @@ def test_equal_import_options_share_one_import(model_cache, mocker):
 
 def test_shared_import_renders_with_each_models_shaders(model_cache, mocker):
     """A shared import draws with the shaders of the model being rendered, not the one that imported it."""
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
     mesh_info = assimp.MeshInfo.__new__(assimp.MeshInfo)
     mesh_info.mesh, mesh_info.uniforms, mesh_info.texture_uniforms = None, {}, {}
@@ -1474,7 +1481,7 @@ def test_camera_keeps_a_source_that_is_not_drawn_predicted(deform_model, mocker)
     """A source used only for its camera would otherwise count as inactive and be evicted after each prediction."""
     source = deform_model()
     camera = assimp.GLTFCamera(source, renpy.display.layout.Null())
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.render, "render", return_value=Render(1, 1))
     camera.render(400, 300, 0, 0)
     assert source in assimp.new_predicted
@@ -1489,7 +1496,7 @@ def test_camera_letterbox_offsets_events(deform_model, mocker):
             seen.append((x, y))
 
     camera = assimp.GLTFCamera(deform_model(), Child())
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.render, "render", return_value=Render(1, 1))
     camera.render(400, 200, 0, 0)
     camera.event(None, 200, 100, 0)
@@ -1614,7 +1621,7 @@ def _progressive_mesh_info(texture, alphamode=0.0, transmission=0.0):
 
 def test_progressive_textures_stream_lightest_first_and_reveal(model_cache, mocker):
     """Cold progressive renders show clay immediately, hide masked/blended meshes until ready, and reveal per mesh."""
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     get_textures = mocker.patch.object(renpy.display.im.cache, "get_textures")
     queued = []
     mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
@@ -1681,7 +1688,7 @@ def test_progressive_textures_stream_lightest_first_and_reveal(model_cache, mock
 
 def test_progressive_textures_already_cached_render_immediately(model_cache, mocker):
     """A scene whose textures are already GPU-resident skips the clay reveal and requests no extra redraws."""
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.im.cache, "texture_ready", return_value=True)
     preload = mocker.patch.object(renpy.display.im.cache, "preload_image")
     redraw = mocker.patch.object(renpy.display.render, "redraw")
@@ -1729,7 +1736,7 @@ def test_preload_retains_model_rendered_before_finish_predict(model_cache):
     data = assimp.ModelData()
     data.memory_size = 1024
     model_cache[model.cache_key] = data
-    assimp.new_predicted.add(model)
+    assimp.new_predicted[model] = None
     assimp.preload()
     assert model_cache.get(model.cache_key) is data
 
@@ -1741,7 +1748,7 @@ def test_reset_predict_and_late_rendered_do_not_pin_dead_models(model_cache, moc
 
     assimp.reset_predict()
     first = assimp.GLTFModel("transient-a.glb", shader="renpy.gltf.pbr")
-    assimp.new_predicted.add(first)
+    assimp.new_predicted[first] = None
     assimp.reset_predict()
     assert first not in assimp.new_predicted
 
@@ -1905,7 +1912,7 @@ def test_progressive_async_import_does_not_block_render(model_cache, mocker):
     redraw = mocker.patch.object(renpy.display.render, "redraw")
 
     model = assimp.GLTFModel("async_room.glb", shader="renpy.gltf.unlit", progressive_textures=True)
-    mocker.patch.object(assimp, "predicted", {model})
+    mocker.patch.object(assimp, "predicted", {model: None})
     with ThreadPoolExecutor(max_workers=1) as pool:
         mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
         assimp.preload()
@@ -1927,7 +1934,7 @@ def test_progressive_async_import_does_not_block_render(model_cache, mocker):
 
 def test_recovering_free_memory_skips_progressive_clay_flash(model_cache, mocker):
     """A settled progressive model reloads synchronously without clay reveal after free_memory(recovering=True)."""
-    mocker.patch.object(assimp, "new_predicted", set())
+    mocker.patch.object(assimp, "new_predicted", {})
     mocker.patch.object(renpy.display.im.cache, "texture_ready", return_value=True)
     get_textures = mocker.patch.object(renpy.display.im.cache, "get_textures")
     mocker.patch.object(renpy.display.im, "render_for_texture", return_value=Render(1, 1))
@@ -2036,3 +2043,207 @@ def test_async_load_models_enqueues_deferred_pbr_variants_and_static_meshes(mode
     assert model not in assimp._pending_shader_parents
     assert any("renpy.gltf.clearcoat" in combo and "renpy.gltf.output" in combo for combo in enqueued_shaders)
     assert queued_meshes == [mesh]
+
+
+def test_prediction_preserves_model_order_and_detects_reorder(model_cache, mocker):
+    """finish_predict keeps models in prediction order and triggers a preload pass when order changes."""
+    start = mocker.patch.object(renpy.display.im.cache, "start_prediction")
+    near = assimp.GLTFModel("near.glb", shader="renpy.gltf.unlit")
+    mid = assimp.GLTFModel("mid.glb", shader="renpy.gltf.unlit")
+    far = assimp.GLTFModel("far.glb", shader="renpy.gltf.unlit")
+
+    assimp.reset_predict()
+    for m in (near, mid, far):
+        m.predict_one()
+    assimp.finish_predict()
+    assert list(assimp.predicted) == [near, mid, far]
+    assert start.call_count == 1
+
+    # Same order does not retrigger.
+    assimp.reset_predict()
+    for m in (near, mid, far):
+        m.predict_one()
+    assimp.finish_predict()
+    assert start.call_count == 1
+
+    # Changed order triggers a fresh preload pass.
+    assimp.reset_predict()
+    for m in (far, near, mid):
+        m.predict_one()
+    assimp.finish_predict()
+    assert list(assimp.predicted) == [far, near, mid]
+    assert start.call_count == 2
+
+
+def test_preload_queues_textures_in_prediction_order_when_far_finishes_first(model_cache, mocker):
+    """Even when a distant model finishes async import first, textures queue strictly in prediction order."""
+    near_release = threading.Event()
+    near_entered = threading.Event()
+    far_done = threading.Event()
+    queued = []
+
+    def fake_load(self):
+        if self.filename == "near.glb":
+            near_entered.set()
+            assert near_release.wait(5)
+        data = assimp.ModelData()
+        data.filename = self.filename
+        data.mesh_info = []
+        data.blit_info = []
+        with assimp.cache_lock:
+            model_cache[self.cache_key] = data
+        if self.filename == "far.glb":
+            far_done.set()
+        return data
+
+    def fake_prepared(self, data):
+        return ({}, {}, {}, (self.filename + ":tex",))
+
+    mocker.patch.object(assimp, "loader", None)
+    mocker.patch.object(assimp.GLTFModel, "load", fake_load)
+    mocker.patch.object(assimp.GLTFModel, "_prepared", fake_prepared)
+    mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+
+    near = assimp.GLTFModel("near.glb", shader="renpy.gltf.unlit")
+    far = assimp.GLTFModel("far.glb", shader="renpy.gltf.unlit")
+    assimp.predicted = {near: None, far: None}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+        assert near_entered.wait(5)
+        assert far_done.wait(5)
+        # Wait briefly so far's worker definitely ran its finally block before near is released.
+        while far.cache_key in assimp._async_loading:
+            threading.Event().wait(0.005)
+        assert queued == []
+        near_release.set()
+
+    assert queued == ["near.glb:tex", "far.glb:tex"]
+
+
+def test_preload_holds_cached_far_model_behind_inflight_near_across_ticks(model_cache, mocker):
+    """A cached distant model waits for an in-flight nearer model even when preload runs on a new tick."""
+    near_release = threading.Event()
+    near_entered = threading.Event()
+    queued = []
+
+    def fake_load(self):
+        near_entered.set()
+        assert near_release.wait(5)
+        data = assimp.ModelData()
+        data.filename = self.filename
+        data.mesh_info = []
+        data.blit_info = []
+        with assimp.cache_lock:
+            model_cache[self.cache_key] = data
+        return data
+
+    mocker.patch.object(assimp, "loader", None)
+    mocker.patch.object(assimp.GLTFModel, "load", fake_load)
+    mocker.patch.object(assimp.GLTFModel, "_prepared", lambda self, data: ({}, {}, {}, (self.filename + ":tex",)))
+    mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+
+    near = assimp.GLTFModel("near.glb", shader="renpy.gltf.unlit")
+    far = assimp.GLTFModel("far.glb", shader="renpy.gltf.unlit")
+    far_data = assimp.ModelData()
+    far_data.filename = "far.glb"
+    far_data.mesh_info = []
+    far_data.blit_info = []
+    model_cache[far.cache_key] = far_data
+    assimp.predicted = {near: None, far: None}
+
+    orig_time = renpy.display.im.cache.time
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+        assert near_entered.wait(5)
+        assert queued == []
+        # Simulate a new interaction tick while near is still importing.
+        renpy.display.im.cache.time = orig_time + 1
+        assimp.preload()
+        assert queued == []
+        near_release.set()
+
+    renpy.display.im.cache.time = orig_time
+    assert queued == ["near.glb:tex", "far.glb:tex"]
+
+
+def test_preload_failed_near_model_does_not_block_far_model(model_cache, mocker):
+    """An import exception in a nearer model still flushes subsequent models in prediction order."""
+    queued = []
+
+    def fake_load(self):
+        if self.filename == "broken_near.glb":
+            raise ValueError("corrupt glb")
+        data = assimp.ModelData()
+        data.filename = self.filename
+        data.mesh_info = []
+        data.blit_info = []
+        with assimp.cache_lock:
+            model_cache[self.cache_key] = data
+        return data
+
+    mocker.patch.object(assimp, "loader", None)
+    mocker.patch.object(assimp.GLTFModel, "load", fake_load)
+    mocker.patch.object(assimp.GLTFModel, "_prepared", lambda self, data: ({}, {}, {}, (self.filename + ":tex",)))
+    mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+    mocker.patch.object(renpy.display.log, "write")
+    mocker.patch.object(renpy.display.log, "exception")
+
+    near = assimp.GLTFModel("broken_near.glb", shader="renpy.gltf.unlit")
+    far = assimp.GLTFModel("ok_far.glb", shader="renpy.gltf.unlit")
+    assimp.predicted = {near: None, far: None}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+
+    assert queued == ["ok_far.glb:tex"]
+    assert near in assimp._async_failed
+
+
+def test_superseded_async_load_does_not_enqueue_stale_textures(model_cache, mocker):
+    """A worker finishing after finish_predict drops its model must not enqueue that model's textures."""
+    old_release = threading.Event()
+    old_entered = threading.Event()
+    queued = []
+
+    def fake_load(self):
+        if self.filename == "old_far.glb":
+            old_entered.set()
+            assert old_release.wait(5)
+        data = assimp.ModelData()
+        data.filename = self.filename
+        data.mesh_info = []
+        data.blit_info = []
+        with assimp.cache_lock:
+            model_cache[self.cache_key] = data
+        return data
+
+    mocker.patch.object(assimp, "loader", None)
+    mocker.patch.object(assimp.GLTFModel, "load", fake_load)
+    mocker.patch.object(assimp.GLTFModel, "_prepared", lambda self, data: ({}, {}, {}, (self.filename + ":tex",)))
+    mocker.patch.object(renpy.display.im.cache, "preload_image", side_effect=queued.append)
+    mocker.patch.object(renpy.display.im.cache, "start_prediction")
+    mocker.patch.object(renpy.display.im, "wake_texture_upload")
+
+    old_far = assimp.GLTFModel("old_far.glb", shader="renpy.gltf.unlit")
+    new_near = assimp.GLTFModel("new_near.glb", shader="renpy.gltf.unlit")
+    assimp.predicted = {old_far: None}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mocker.patch.object(renpy.display.im.cache, "get_decode_pool", return_value=pool)
+        assimp.preload()
+        assert old_entered.wait(5)
+
+        # Supersede prediction with new_near before old_far completes.
+        assimp.reset_predict()
+        new_near.predict_one()
+        assimp.finish_predict()
+        old_release.set()
+
+    assert queued == []

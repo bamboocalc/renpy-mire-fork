@@ -502,8 +502,17 @@ def clear_settled_renders():
 
 def free_memory(recovering=False):
     global cache_generation
+    global _predict_generation
+    global _preload_order
+    global _preload_cursor
+    global _preload_key
     with cache_lock:
         cache_generation += 1
+        _predict_generation += 1
+        _preload_order = None
+        _preload_cursor = 0
+        _preload_key = None
+        _async_ordered_keys.clear()
         if recovering:
             _recovery_sync.update(_settled_progressive)
         else:
@@ -792,21 +801,27 @@ cache: collections.OrderedDict[tuple, ModelData] = collections.OrderedDict()
 cache_lock = threading.Lock()
 "Protects cache membership and recency without waiting for native imports."
 
-predicted: set[GLTFModel]|None = None
-"The set of models that are predicted to be loaded."
+predicted: dict[GLTFModel, None]|None = None
+"The models predicted to be loaded, in prediction order."
 
-new_predicted: set[GLTFModel] = set()
+new_predicted: dict[GLTFModel, None] = {}
 "The same, but before finish_predict() is called."
 
 _late_rendered = weakref.WeakSet()
 _post_predict_set = None
 _async_loading = set()
+_async_ordered_keys = set()
 _async_failed = weakref.WeakSet()
 _settled_progressive = weakref.WeakSet()
 _recovery_sync = weakref.WeakSet()
 _pending_shader_parents = weakref.WeakKeyDictionary()
 _settled_renders = weakref.WeakKeyDictionary()
 _settled_casters = {}
+_predict_generation: int = 0
+_preload_order = None
+_preload_cursor: int = 0
+_preload_key = None
+_preload_flushing: bool = False
 _IMMUTABLE_UNIFORM_TYPES = (int, float, bool, str, tuple, type(None))
 
 
@@ -833,14 +848,53 @@ def _enqueue_loaded_model_assets(models, data):
                     queue_mesh(mi.mesh)
 
 
+def _flush_ordered_preloads():
+    """Flush contiguous ready models in prediction order without holding cache_lock during callbacks."""
+    global _preload_cursor
+    global _preload_flushing
+
+    with cache_lock:
+        if _preload_flushing:
+            return
+        _preload_flushing = True
+
+    try:
+        while True:
+            ready = []
+            with cache_lock:
+                order = _preload_order
+                if order is None:
+                    _preload_flushing = False
+                    return
+                while _preload_cursor < len(order):
+                    model, key = order[_preload_cursor]
+                    data = cache.get(key)
+                    if data is not None:
+                        ready.append((model, data))
+                        _preload_cursor += 1
+                    elif key in _async_loading or key in loading:
+                        break
+                    else:
+                        _preload_cursor += 1
+                if not ready:
+                    _preload_flushing = False
+                    return
+            for model, data in ready:
+                _enqueue_loaded_model_assets((model,), data)
+                # Instances sharing an import differ in texture overrides, so each instance still preloads its own.
+                for d in model._prepared(data)[3]:
+                    renpy.display.im.cache.preload_image(d)
+    except BaseException:
+        with cache_lock:
+            _preload_flushing = False
+        raise
+
+
 def _async_load_models(models, key):
-    """Import one uncached model key off the main thread and queue every waiter's textures."""
+    """Import one uncached model key off the main thread and queue textures in prediction order."""
+    data = None
     try:
         data = models[0].load()
-        _enqueue_loaded_model_assets(models, data)
-        for model in models:
-            for d in model._prepared(data)[3]:
-                renpy.display.im.cache.preload_image(d)
     except Exception:
         with cache_lock:
             _async_failed.update(models)
@@ -849,6 +903,17 @@ def _async_load_models(models, key):
     finally:
         with cache_lock:
             _async_loading.discard(key)
+            ordered = key in _async_ordered_keys
+            _async_ordered_keys.discard(key)
+            has_order = _preload_order is not None
+        if ordered or has_order:
+            if has_order:
+                _flush_ordered_preloads()
+        elif data is not None:
+            _enqueue_loaded_model_assets(models, data)
+            for model in models:
+                for d in model._prepared(data)[3]:
+                    renpy.display.im.cache.preload_image(d)
         renpy.display.im.wake_texture_upload()
 
 
@@ -856,7 +921,7 @@ cdef void _record_rendered(model):
     if new_predicted is _post_predict_set:
         _late_rendered.add(model)
     else:
-        new_predicted.add(model)
+        new_predicted[model] = None
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
@@ -2924,7 +2989,7 @@ class GLTFModel(Displayable):
         return ()
 
     def predict_one(self):
-        new_predicted.add(self)
+        new_predicted[self] = None
 
     def __hash__(self):
         return id(self)
@@ -3973,7 +4038,7 @@ def reset_predict():
     global new_predicted
     global _post_predict_set
 
-    new_predicted = set()
+    new_predicted = {}
     _post_predict_set = None
     _late_rendered.clear()
 
@@ -3986,12 +4051,21 @@ def finish_predict():
     global predicted
     global new_predicted
     global _post_predict_set
+    global _predict_generation
+    global _preload_order
+    global _preload_cursor
+    global _preload_key
 
-    changed = new_predicted != predicted
-    _post_predict_set = set()
+    changed = predicted is None or list(new_predicted) != list(predicted)
+    _post_predict_set = {}
     predicted, new_predicted = new_predicted, _post_predict_set
     _late_rendered.clear()
     if changed:
+        with cache_lock:
+            _predict_generation += 1
+            _preload_order = None
+            _preload_cursor = 0
+            _preload_key = None
         renpy.display.im.cache.start_prediction()
 
 
@@ -3999,6 +4073,10 @@ def preload():
     """
     Called to preload predicted models.
     """
+
+    global _preload_order
+    global _preload_cursor
+    global _preload_key
 
     if predicted is None:
         return
@@ -4023,26 +4101,22 @@ def preload():
 
     pool = renpy.display.im.cache.get_decode_pool() if loader is None else None
     if pool is not None:
-        hits = []
+        ordered = [i for i in active if isinstance(i, GLTFModel)]
+        im_time = getattr(renpy.display.im.cache, "time", 0)
         misses = {}
         with cache_lock:
-            for i in active:
-                if not isinstance(i, GLTFModel):
-                    continue
+            pass_key = (im_time, _predict_generation, tuple(ordered))
+            if _preload_key != pass_key:
+                _preload_key = pass_key
+                _preload_order = [(i, i.cache_key) for i in ordered]
+                _preload_cursor = 0
+            for i in ordered:
                 key = i.cache_key
-                data = cache.get(key)
-                if data is not None:
-                    hits.append((i, data))
-                elif key not in _async_loading and key not in loading:
+                if key not in cache and key not in _async_loading and key not in loading:
                     misses.setdefault(key, []).append(i)
             for key in misses:
                 _async_loading.add(key)
-
-        for i, data in hits:
-            _enqueue_loaded_model_assets((i,), data)
-            # Instances sharing an import differ in texture overrides, so a cache hit still preloads its own.
-            for d in i._prepared(data)[3]:
-                renpy.display.im.cache.preload_image(d)
+                _async_ordered_keys.add(key)
 
         for key, models in misses.items():
             try:
@@ -4050,6 +4124,8 @@ def preload():
             except RuntimeError:
                 with cache_lock:
                     _async_loading.discard(key)
+                    _async_ordered_keys.discard(key)
+        _flush_ordered_preloads()
         return
 
     for i in active:
