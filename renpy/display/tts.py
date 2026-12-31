@@ -661,7 +661,8 @@ class WindowsTTS(object):
         speed = renpy.game.preferences.tts_speed
         rate = max(-10, min(10, int(5 * (speed - 1))))
 
-        # The text and voice go through the environment; quoting them into the script let apostrophes end the string.
+        # The text and voice are passed through the environment, so that no text can end the PowerShell string
+        # and run commands.
         env = dict(os.environ, RENPY_TTS_TEXT=s)
 
         if voice is not None:

@@ -100,7 +100,7 @@ init python:
         return new.number == numbers[0]
 
     def target_reuse__released():
-        """Track an unused HDR target and its depth texture through the pool's two-frame lifetime."""
+        """Track an unused HDR target and its depth texture through the pool's retention lifetime."""
         loader = renpy.display.draw.texture_loader
         loader.cleanup(flush=True)
         before = loader.get_texture_size()
@@ -109,7 +109,8 @@ init python:
         target = None
         loader.cleanup()
         pooled = loader.get_texture_size()
-        loader.cleanup()
+        for _ in range(renpy.gl2.gl2texture.RTT_POOL_FRAMES_RETENTION - 1):
+            loader.cleanup()
         retained = loader.get_texture_size()
         loader.cleanup()
         return before, allocated, pooled, retained, loader.get_texture_size()

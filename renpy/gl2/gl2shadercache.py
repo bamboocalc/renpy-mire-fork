@@ -673,6 +673,7 @@ class ShaderPart(object):
 
             raise Exception("In shader {}: glsl={!r} is not a known GLSL dialect. Use {}.".format(name, glsl, options))
 
+        # This is checked before the part is registered, so that it doesn't replace a valid part with the same name.
         for k in kwargs:
             if (local is None) and k in ("vertex_" + FIRST, "vertex_" + LAST, "fragment_" + FIRST, "fragment_" + LAST):
                 raise Exception(f"In shader {name}: {k} can only be given to a shader part that is given local.")

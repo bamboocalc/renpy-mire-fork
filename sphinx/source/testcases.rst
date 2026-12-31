@@ -1740,4 +1740,4 @@ You can find real tests in the Ren'Py source code:
 
 * `<https://github.com/renpy/renpy/blob/master/tutorial/game/testcases.rpy>`_
 * `<https://github.com/renpy/renpy/blob/master/gui/game/testcases.rpy>`_
-* `<https://github.com/renpy/renpy/blob/master/launcher/game/testcases.rpy>`_
+* `<https://github.com/renpy/renpy/blob/master/launcher/game/testcases.rpy>`_

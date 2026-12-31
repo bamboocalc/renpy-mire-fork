@@ -139,10 +139,11 @@ init python:
         import renpy.pygame as pygame
         loader = renpy.display.draw.texture_loader
         # Drain any unrelated queued uploads first so the next step starts `large`.
+        loader.finish_upload(wait=True)
         while loader.ready_one_texture():
             pass
         large = texture_upload__make()
-        assert loader.ready_one_texture()
+        large.load(partial=True)
         assert not large.loaded
         small_surface = pygame.Surface((16, 16), pygame.SRCALPHA, 32)
         small_surface.fill((0, 255, 0, 255))
@@ -175,6 +176,8 @@ testsuite texture_upload:
 
     after testcase:
         $ config.texture_upload_chunk_size = _upload_chunk_size
+        if not screen "main_menu":
+            run MainMenu(confirm=False, save=False)
 
     testcase rg8_matches_rgba_on_a_pitched_surface:
         assert eval texture_upload__compare_rg8()
@@ -214,13 +217,13 @@ testsuite texture_upload:
         assert eval _upload_uniform_blue == 255
 
     testcase static_prediction_pause_finishes_uploads:
-        run Jump("texture_upload_prediction_fixture")
+        run Start("texture_upload_prediction_fixture")
         pause 0.01 until eval _upload_prediction_done timeout 10.0
         assert eval _upload_prediction_done
 
     testcase prediction_waits_for_large_texture_uploads:
         $ _upload_loaded = False
-        run Jump("texture_upload_large_prediction_fixture")
+        run Start("texture_upload_large_prediction_fixture")
         pause 0.01 until eval _upload_loaded timeout 10.0
         assert eval _upload_loaded
         assert eval not _upload_pending

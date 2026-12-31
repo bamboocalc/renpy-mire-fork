@@ -246,7 +246,7 @@ def test_loads_launcher_manifest_public_key():
     vk = ecsign.VerifyingKey.from_pem(pem)
 
     assert vk.curve is ecsign.SECP256k1
-    assert vk.to_pem() == pem
+    assert vk.to_pem() == pem.replace(b"\r\n", b"\n")
 
 
 def test_rejects_pkcs8_with_conflicting_sec1_curve():

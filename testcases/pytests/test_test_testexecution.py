@@ -884,6 +884,25 @@ def test_testcase_python_generator_reads_the_test_scope(exec_scope: dict[str, ob
     assert renpy.python.store_dicts[EXEC_STORE]["total"] == 15
 
 
+def test_testcase_python_annotation_leaves_nothing_behind(exec_scope: dict[str, object]):
+    """An annotated assignment in testcase Python sets the variable, and adds nothing else to the store or the scope."""
+
+    before = set(renpy.python.store_dicts[EXEC_STORE])
+
+    testexecution.scoped_exec("count: int = param\n", store=EXEC_STORE)
+
+    assert renpy.python.store_dicts[EXEC_STORE]["count"] == 5
+    assert set(renpy.python.store_dicts[EXEC_STORE]) - before == {"count"}
+    assert exec_scope == {"param": 5}
+
+
+def test_testcase_python_rejects_lazy_import(exec_scope: dict[str, object]):
+    """A lazy import in testcase Python is a syntax error, as in a game's script, since its proxy can't be saved."""
+
+    with pytest.raises(SyntaxError, match="lazy imports are not supported"):
+        testexecution.scoped_exec("lazy import json\n", store=EXEC_STORE)
+
+
 def test_hidden_testcase_python_changes_neither_store_nor_scope(exec_scope: dict[str, object]):
     """With `hide`, variables and imports made by testcase Python are discarded, while its effects on objects stay."""
 

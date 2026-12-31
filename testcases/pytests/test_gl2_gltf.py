@@ -792,12 +792,13 @@ def test_opaque_shadow_casters_route_to_depth_only_shaders():
     assert trans_off.children[0][0].shaders == ("renpy.gltf.shadow_opaque",)
 
 
-def test_pbr_shader_declares_present_defaults_and_flat_eye():
-    """PBR and unlit shaders declare default_u_material_*_present=1.0 and flat v__eye for lossless uniform guards."""
+def test_pbr_shader_declares_present_defaults_and_eye_varying():
+    """PBR and unlit shaders declare default_u_material_*_present=1.0 and non-flat v__eye for GLSL ES 1.00 compatibility."""
     from pathlib import Path
 
     source = (Path(renpy.__file__).parent / "common" / "_shaders.rpym").read_text(encoding="utf-8")
-    assert "flat out vec4 v__eye;" in source
+    assert "out vec4 v__eye;" in source
+    assert "flat out vec4 v__eye;" not in source
     assert "default_u_material_base_color_present=1.0" in source
     assert "default_u_material_metalness_present=1.0" in source
     assert "default_u_material_lightmap_present=1.0" in source

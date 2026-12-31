@@ -84,7 +84,10 @@ Read this before changing engine behavior; most Ren'Py bugs come from violating 
    Engine variables visible to games use a leading `_` (e.g. `_window`, `_rollback`) so they do not
    collide with game names. Variables set with `define`, and stores with `_constant = True`, are
    constants: not saved and not rolled back, so they must not be mutated after init. Script code
-   sees `renpy` as `renpy.exports`.
+   sees `renpy` as `renpy.exports`. Everything in a store can be saved, so `WrapNode` in
+   [python.py](renpy/python.py) keeps unsaveable objects Python would put there out: it rejects
+   `lazy import`, and turns a store-level annotation (`x: int = 1`) into an assignment plus a call to
+   `renpy.python.annotate_store`, which records it on the `StoreDict` only during init.
 5. **Game phase.** A [Context](renpy/execution.py) (`renpy.game.context()`) walks AST nodes by
    calling `Node.execute()`. Statements that wait for the player call `renpy.ui.interact()`, which
    runs `Interface.interact` in [core.py](renpy/display/core.py): show screens, render, handle
@@ -164,7 +167,7 @@ These are the changes that break real games. Check each one that applies.
 
 ## Conventions
 
-- Python 3.12 only ([pyproject.toml](pyproject.toml)); Ruff line length 120;
+- Python 3.15 only ([pyproject.toml](pyproject.toml)); Ruff line length 120;
   Many files still start with `from __future__ ...` and `from renpy.compat import ...` lines; keep
   them in files that have them and match the file's existing style. Do not reformat files.
 - Preserve existing line wrapping and indentation in Ren'Py documentation, including

@@ -262,11 +262,11 @@ def test_load_string_adds_statements_with_compiled_python(string_script: Script)
     "source, lines",
     [
         ('"A line of dialogue."\n$ 1 = broken\nreturn\n', [2]),
-        ("python:\n    fine = 1\n    return\nreturn\n", [3]),
+        ("python:\n    fine = 1\n    lazy import json\nreturn\n", [3]),
         ("$ 1 = broken\n$ fine = 1\n$ 2 = broken\n", [1, 3]),
         ("python:\n    1 = broken\n$ 1 = broken\n", [3, 2]),
     ],
-    ids=["dollar-line", "return-outside-function", "two-errors", "same-error-on-two-lines"],
+    ids=["dollar-line", "lazy-import-in-block", "two-errors", "same-error-on-two-lines"],
 )
 def test_load_string_python_syntax_error_adds_nothing(string_script: Script, source: str, lines: list[int]):
     """

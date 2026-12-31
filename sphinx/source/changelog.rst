@@ -76,6 +76,49 @@ A transform can choose which properties it inherits from the transform it replac
 ``inherit zoom, matrixcolor`` keeps the old zoom and color while every other property starts at its default, and
 ``inherit None`` inherits nothing.
 
+Python 3.15
+-----------
+
+Ren'Py uses Python 3.15 on all platforms. For what is new in Python since 3.12, see:
+
+* `What's New in Python 3.13 <https://docs.python.org/3/whatsnew/3.13.html>`_
+* `What's New in Python 3.14 <https://docs.python.org/3/whatsnew/3.14.html>`_
+* `What's New in Python 3.15 <https://docs.python.org/3/whatsnew/3.15.html>`_
+
+A game that annotates a variable in a Python statement, such as ``$ points: int = 0``, can be saved and loaded. The
+annotations of variables annotated during the init phase can be read from the store's ``__annotations__``, such as
+``store.__annotations__``.
+
+The union of a dict created in Ren'Py script and a ``frozendict`` is a dict that takes part in rollback.
+
+Lazy imports aren't supported in Ren'Py script, see :ref:`the incompatible changes <incompatible-8.7.0>`.
+
+Other Changes
+-------------
+
+Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
+``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
+raising an error. When the name is misspelled, the error message suggests the closest documented configuration
+variable.
+
+Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
+quantum computers, for use by future versions of features that sign data.
+
+Lint's Orphan Translations heading shows how many files have orphan translations, so it's easier to track the files
+left to fix after each run.
+
+A Python statement in a store can import from that store's package with ``from . import name``, instead of
+failing with an AttributeError when the script is compiled. Constants imported from the default store, with
+``from store import name``, are treated as constant in the importing store.
+
+:func:`renpy.load_string` and the console report a syntax error in the Python of the script they are given, and
+load nothing, instead of failing when that Python is run.
+
+.. _renpy-8.6.3:
+
+8.6.3
+=====
+
 Security
 --------
 
@@ -106,31 +149,6 @@ updated. See :ref:`incompatible-8.6.3`.
 The launcher requires ML-DSA-65 signatures on the installer scripts it downloads to add extensions, such as Visual
 Studio Code support.
 
-Other Changes
--------------
-
-Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
-``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
-raising an error. When the name is misspelled, the error message suggests the closest documented configuration
-variable.
-
-Lint's Orphan Translations heading shows how many files have orphan translations, so it's easier to track the files
-left to fix after each run.
-
-:func:`renpy.load_string` and the console report a syntax error in the Python of the script they are given, and
-load nothing, instead of failing when that Python is run.
-
-
-.. _renpy-8.6.3:
-
-8.6.3
-=====
-
-Translations
-------------
-
-The Question has been translated into Arabic with an RTL layout.
-
 Fixes
 -----
 
@@ -140,10 +158,13 @@ it, which raised an error when the brackets did not name a variable. The save an
 ``brackets=True`` and show the result with ``substitute False``, so the whole save name is shown, and it is not
 translated there. See :ref:`incompatible-8.6.3`.
 
-A touch that the system cancels, such as one a web browser takes over to zoom the page, is not treated as a click,
-instead of activating the button under the finger or advancing dialogue. To detect this, the ``FINGERCANCELED``
-event is enabled by default, so the event methods of creator-defined displayables receive it. See
-:doc:`pygame_events`.
+Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
+corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
+subsampling.
+
+When self-voicing falls back to the system speech command, auto-forward and ``{nw}`` continue once speech ends.
+On Windows, lines containing quotes are spoken, and spoken text can't run commands. On Linux, lines starting with a
+dash are spoken.
 
 In a screen that contains ``transclude``, ``use screen as name`` assigns ``name`` when the screen is itself used
 with a block, instead of leaving it unset, which raised a NameError or picked up a variable of the same name.
@@ -153,32 +174,21 @@ reported as a NameError, instead of the error report itself failing with that ot
 
 Fixed a crash that occasionally occured while stopping a movie.
 
-Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
-corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
-subsampling.
-
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
 browsers that use the wasm decoder (see :var:`config.webaudio_required_types`), such as Safari.
+
+On Android, a game that goes to the background releases the audio device, instead of keeping it open, which prevented
+the phone or tablet from sleeping and drained the battery.
 
 :func:`im.Blur` correctly blurs small images, and images cropped with :func:`im.Crop`, instead of reading and
 writing memory outside the image, which could crash the game or blur the wrong pixels. Very large blur radii are
 capped at 4096.
-
-When self-voicing falls back to the system speech command, auto-forward and ``{nw}`` continue once speech ends.
-On Windows, lines containing quotes are spoken, and spoken text can't run commands. On Linux, lines starting with a
-dash are spoken.
 
 Autosaves happen while something on screen animates every frame, such as a looping transform, a movie, or
 particles, instead of being skipped because their screenshot timed out.
 
 Each check for new events asks the operating system for input once, instead of asking again for every queued event,
 which could slow the game down during fast mouse or controller input.
-
-A :func:`Layer` that hasn't been shown can be rendered, such as with :func:`renpy.render_to_surface`, and displays the
-current contents of the layer, instead of raising an AttributeError.
-
-On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
-every 15 milliseconds, instead of up to twice for every script file.
 
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
 
@@ -196,6 +206,20 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+A :func:`Layer` that hasn't been shown can be rendered, such as with :func:`renpy.render_to_surface`, and displays the
+current contents of the layer, instead of raising an AttributeError.
+
+On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
+every 15 milliseconds, instead of up to twice for every script file.
+
+On the web, pinching a touchscreen zooms the page containing the game, and dragging with two fingers pans it,
+instead of the browser ignoring the gesture.
+
+A touch that the system cancels, such as one a web browser takes over to zoom the page, is not treated as a click,
+instead of activating the button under the finger or advancing dialogue. To detect this, the ``FINGERCANCELED``
+event is enabled by default, so the event methods of creator-defined displayables receive it. See
+:doc:`pygame_events`.
+
 :func:`renpy.invoke_in_new_context` restores dynamic variables when the function returns, instead of leaking them
 into the calling context, which could leave history recording off or overlays hidden after a yes/no prompt.
 
@@ -208,15 +232,27 @@ Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func
 When a game has no ``input`` screen, :func:`renpy.input` now honors its `copypaste`, `mask`,
 `pixel_width`, and `multiline` arguments.
 
-Preference changes are saved after newer persistent data is merged into a running game.
+Building a game for the web leaves the update files from an earlier build in place, instead of replacing
+``updates.json`` with one that lists no packages.
 
-Building a game for the web leaves the update files from an earlier build in place. Distributions exclude
-the private update keys ``update.pem`` and ``update_mldsa.pem``. New projects also exclude both keys from Git.
-See :doc:`updater` for existing projects.
+The default :file:`.gitignore` for new projects excludes the private keys used to sign updates, ``update.pem`` and
+``update_mldsa.pem``. In an existing project that is kept in Git, add both files to :file:`.gitignore`, and see
+:doc:`updater` if either has already been committed.
+
+Downloading a Ren'Py Sync that belongs to a different game leaves the game's files alone, instead of adding the other
+game's saves and persistent data after reporting the error. Persistent data in a sync from a trusted device is always
+used, instead of being ignored if the game had saved its own since the upload.
+
+Preference changes are saved after newer persistent data is merged into a running game, instead of being lost.
 
 When a screen that is already showing is shown again more than once before it is redrawn, such as by two calls to
 :func:`renpy.show_screen` in a row, an ATL transform on a displayable added to the screen starts when the displayable
 first appears, instead of as if it had been there since the screen was first shown.
+
+Translations
+------------
+
+The Question has been translated into Arabic with an RTL layout.
 
 .. _renpy-8.6.2:
 
@@ -435,7 +471,6 @@ rendering:
   Redrawing the screen no longer starves prediction.
 * When preloading images, decoding is now spread across multiple threads.
 * Texture uploads are now limited to a time budget each frame, to avoid hitches when many textures are loaded at once.
-* Desktop games can set :var:`config.texture_upload_use_pbo` to False to use direct software surface uploads.
 * A cache of OpenGL state is used to skip redundant state changes.
 * Mesh data that has not changed reuses existing GPU buffers, meshes are uploaded in bulk, and clipped meshes are
   cached.
@@ -443,8 +478,7 @@ rendering:
   drawn.
 * On desktop platforms, movies are uploaded as YUV textures, and YUV conversion, when required, takes place off the
   main thread.
-* Persistent data is generated asynchronously, and written to disk in a background thread. The per-interaction check
-  for persistent data saved by another process no longer waits for a save scan in progress.
+* Persistent data is generated asynchronously, and written to disk in a background thread.
 * Parsed text substitutions are cached, making screens that redraw interpolated text faster.
 
 Shader combinations used by predicted displayables are now compiled during
@@ -455,129 +489,6 @@ idle prediction, reducing stalls when they are first shown. The new
 When supported by the graphics driver, linked shader programs can now be cached
 across launches. This reduces first-use shader compilation and linking hitches
 after a program has been encountered once.
-
-3D Model Loading
-----------------
-
-Desktop scenes offer opt-in depth peeling for intersecting transparent
-surfaces, offscreen refraction margins, and two/four directional shadow
-cascades with stable texel grids and blended transitions. Colored shadow
-atlases carry glass tint, Fresnel and volume absorption through two surfaces.
-Bounded single-interface caustics move refracted flux to visible receivers
-with a finite brightness cap. See :doc:`model` for costs and limits.
-
-Scene-enabled glTF models support CPU linear-blend skinning, position/normal/
-tangent morph targets, and animated morph weights. Clip blending supports
-weighted poses and timed crossfades. Deformed geometry participates in bounds,
-shadows, materials, and refraction without storing native meshes in saves.
-
-Desktop PBR materials support specular weight/tint, clearcoat with independent
-normal maps, and Charlie sheen. Environment filtering has three quality levels
-and a bounded GPU cache. Up to two static box reflection probes provide local
-parallax correction and blend into the global environment. Imported glTF
-cameras support authored projections and animated camera rigs.
-
-``GLTFDepthOfField`` filters retained scene depth in HDR before tone mapping.
-The ``renpy.gltf.baked_srgb`` shader adapts existing baked color/depth-in-alpha
-shaders for composition with PBR glass, and ``GLTFScene(tone_mapping=None)``
-keeps their display values. Shaders applied above a depth-output scene can read
-its camera distances. Texture staging tools create independent
-optimized asset copies, and disjoint smooth panes share refraction copies.
-
-``GLTFModel(..., scene=True)`` preserves named scene nodes and materials for
-per-instance transforms, visibility, and material overrides. Node translation,
-rotation, and scale animation support STEP, LINEAR, and CUBICSPLINE clips,
-with looping, reverse speed, fixed poses, and saved playback state. Scene
-diagnostics identify source objects and unsupported asset features. A desktop
-room benchmark compares opaque, shadowed, and refractive rendering. See
-:doc:`model` for the controls and current limits.
-
-Desktop scenes reuse unchanged shadow faces and atlases within a bounded
-renderer cache. Camera movement does not rebuild world-space shadows.
-Optional renderer instrumentation reports per-pass CPU submission and GPU
-timestamp intervals, draw counts, culling, and refraction copies. The room
-benchmark compares cached and uncached output and timings.
-
-Desktop PBR scenes support imported ``KHR_lights_punctual`` lights and
-script-created ``GLTFLight`` displayables, with directional, point, and spot
-lighting. Up to eight active lights share filtered depth-atlas shadows,
-with per-model casting and receiving controls. ``KHR_materials_transmission``,
-``KHR_materials_volume``, and ``KHR_materials_ior`` add layered glass,
-rough transmission, volume absorption, and screen-space refraction.
-Mobile and Web are unsupported. See :doc:`model` for units, cost, and limits.
-
-PBR scenes can load Radiance ``.hdr`` environment maps as linear half-float
-textures, preserving highlights through filtering and reflections. glTF
-materials support ``KHR_materials_emissive_strength``, with an independent
-multiplier that can be overridden on a model. Zero-roughness environment
-reflections retain their sharpness.
-
-``GLTFScene`` and the opt-in ``renpy.gltf.pbr`` shader add directional lighting,
-filtered environment reflections, metallic/roughness shading, normal maps,
-emission, and indirect occlusion. Scenes blend in linear HDR before exposure
-and tone mapping. The built-in unlit shader also supports this scene target.
-See :doc:`model` for setup, hardware requirements, and current limits.
-
-``GLTFModel(..., material=True)`` provides a built-in unlit material, standard
-material defaults, two UV sets, vertex colors, per-texture samplers, and
-``KHR_texture_transform`` support. Color textures use sRGB storage and data
-maps remain linear. Explicit uniform and texture overrides take precedence
-over imported material values. Existing custom shaders retain the legacy
-import path by default.
-
-GLTF models can opt into material alpha modes with ``material_alpha=True`` and
-a compatible shader. Opaque and cutout materials write depth, while blended
-meshes draw afterward in camera order without writing depth. Models under a
-shared ``gl_depth True`` camera share the transparent pass. See :doc:`model`
-for a shader example and the limits of sorting transparent meshes.
-
-GLTF models can opt into camera visibility culling with ``frustum_cull=True``.
-
-2D effects can use ``gl_depth_test False`` to follow draw order without testing
-or writing depth inside a depth-tested camera. Other geometry retains depth
-testing.
-
-The optional :var:`config.texture_upload_chunk_size` divides predicted opaque
-and premultiplied texture uploads into cooperative steps. Both options retain
-the previous behavior by default. Engine diagnostics and a source-tree texture
-reporting tool help identify upload stalls and scene texture working sets.
-An immediately needed image finishes its own uploads without draining the
-upload queue for unrelated predicted images.
-Prediction pauses wait for the final decode batch and queued texture uploads,
-while continuing to yield to animated loading screens.
-
-GLTF model import releases the Python global interpreter lock during native
-Assimp loading and skips tangent generation when tangents are not requested.
-Concurrent requests for the same model share the completed import. GLTFModels
-with the same file, `tangents`, and `zoom` share one import, even when they
-use different shaders.
-
-Verified static GLB files can skip redundant geometry processing with
-:var:`config.gltf_preprocessed_geometry`.
-
-When :var:`config.compressed_textures` is True, textures such as those of a
-GLTFModel load a BC7 KTX2 file with the same name in place of the image file,
-if the GPU supports BC7. The compressed data is uploaded without decoding, and
-takes a quarter of the GPU memory of an RGBA texture.
-
-Textures load faster, which matters most for GLTF models with many large
-textures. A GLTFModel that renders before its textures are loaded decodes the
-missing ones in parallel on the preload decode threads, and uploads each one as
-it finishes. Two threads that need the same image now share one decode. Images
-without an alpha channel skip the premultiplication pass when they are
-uploaded, and :func:`RawTexture` images skip a copy into a bordered surface.
-Converting decoded images to RGBA and copying imported meshes no longer hold
-the Python global interpreter lock. When prediction queues a texture while the
-screen is idle, Ren'Py draws a frame to upload it instead of waiting for its
-next periodic redraw. The optional :var:`config.texture_free_chunk_size`
-spreads the deletion of a departing scene's textures over several frames, for
-drivers that stutter when a large amount of texture memory is freed at once.
-QOI images decode about 1.5 times as fast, with the same pixels as before.
-
-GLTF models expose their shader combinations to idle shader prediction.
-The optional :var:`config.gltf_model_cache_size_mb` budget retains recently
-used imported models after they leave prediction. Textures continue to use
-Ren'Py's existing image cache.
 
 Accessibility
 -------------
@@ -646,31 +557,6 @@ now work on uniforms supplied by displayables and transforms.
 
 Graphics
 --------
-
-The framerate limiter no longer delays a requested frame until a future
-displayable redraw.
-
-A crop or other clipping above a perspective camera, as from :tpref:`perspective`
-or the ``camera`` statement, now clips what the camera shows. It used to draw nothing,
-because the clip polygon went through the projection. The clip becomes a scissor
-rectangle there; a clip rotated on screen is replaced by its bounding rectangle.
-
-A mesh drawn under a perspective camera is now oversampled by the zoom it is
-shown at. It used to be oversampled by :var:`config.mesh_oversample` whatever
-its zoom, so a full-screen :func:`AlphaMask` on a layer with ``camera at``
-a perspective transform rendered textures up to the GPU size limit each frame.
-
-Depth testing now works in every frame after a texture is rendered from a
-displayable that has ``gl_depth`` itself, such as the child of a :class:`Model`.
-That texture used to leave depth testing off for every later render.
-
-The ``gl_mesh_oversample_scale`` property is now documented and can be set
-on a Transform, as described at :ref:`gl-properties`.
-
-The new ``gl_depth_texture`` property keeps the depth buffer of a texture
-rendered for a mesh, and shaders can sample it with the ``__depth`` suffix,
-such as ``tex0__depth``. The tex0 to tex3 samplers now accept the ``__res``,
-``__virtual_size``, and ``__depth`` suffixes.
 
 The new :func:`RawTexture` displayable loads an image as a texture without
 optimizing its bounds, and can skip alpha premultiplication. :meth:`Model.texture`
@@ -751,9 +637,6 @@ is long enough to allow the `loop` movie to load.
 
 The new :var:`config.audio_directories` variable is a list of directories that are searched for audio Files
 and used to populate the :ref:`audio-namespace <audio-namespace>`.
-
-Setting a channel to the audio filter it already has no longer crackles or restarts that filter, and channels given
-the same filter no longer share its state. A filter change made during a fade now continues from what is audible.
 
 Clipboard
 ---------

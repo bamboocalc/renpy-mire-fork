@@ -2592,6 +2592,7 @@ cdef class GLTexture(GL2Model):
                 self.loader.allocated.add(self.number)
                 self.uploading = True
                 self.upload_y = 0
+                self.loader.texture_load_queue.add(self, only_pending=True)
 
             while self.upload_y < self.height:
                 rows = self.height - self.upload_y

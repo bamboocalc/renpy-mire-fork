@@ -459,7 +459,7 @@ init python:
         out vec3 v__normal;
         out vec3 v__tangent;
         out vec3 v__bitangent;
-        flat out vec4 v__eye;
+        out vec4 v__eye;
     """ + _gltf_specular_variables + _gltf_clearcoat_variables + _gltf_sheen_variables + _gltf_cascade_variables + _gltf_glass_shadow_variables + _gltf_reveal_variables,
         default_u_gltf_texture_reveal=1.0,
         default_u_gltf_reveal_plane=(0.0, 0.0, 0.0, 0.5),

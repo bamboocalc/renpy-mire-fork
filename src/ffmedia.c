@@ -1550,11 +1550,11 @@ static int decode_thread(void *arg) {
 
 	err = avformat_open_input(&ctx, ms->filename, NULL, NULL);
 	if (err) {
-		avformat_free_context(ctx);
-		ms->ctx = NULL;
-		/* FFmpeg frees the context on failure, but a custom I/O context stays ours. */
+		/* FFmpeg leaves custom IO open, and may have replaced its buffer. */
 		av_freep(&io_context->buffer);
 		avio_context_free(&io_context);
+		avformat_free_context(ctx);
+		ms->ctx = NULL;
 		goto finish;
 	}
 

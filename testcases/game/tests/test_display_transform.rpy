@@ -90,7 +90,7 @@ transform transforms__inherit__none:
     inherit None
 
 label transforms__inherit_label_all:
-    scene
+    scene bg room
     show eileen happy at transforms__inherit__start
     "Start"
     show eileen happy at transforms__inherit__all
@@ -98,7 +98,7 @@ label transforms__inherit_label_all:
     return
 
 label transforms__inherit_label_zoom:
-    scene
+    scene bg room
     show eileen happy at transforms__inherit__start
     "Start"
     show eileen happy at transforms__inherit__zoom
@@ -106,7 +106,7 @@ label transforms__inherit_label_zoom:
     return
 
 label transforms__inherit_label_none:
-    scene
+    scene bg room
     show eileen happy at transforms__inherit__start
     "Start"
     show eileen happy at transforms__inherit__none
