@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -21,7 +21,6 @@
 
 init python:
     import random
-    import codecs
     import re
     import sys
 
@@ -171,15 +170,17 @@ init python:
         lines.
         """
 
-        f = codecs.open(filename, "rb", "utf-8")
-        data = f.read()
-        f.close()
+        with open(filename, "r", encoding="utf-8", newline="") as f:
+            data = f.read()
 
         # The result.
         rv = [ ]
 
         # The current position we're looking at in the buffer.
         pos = 0
+
+        # The line that we're building up. It's set here for an empty file.
+        line = ""
 
         # Looping over the lines in the file.
         while pos < len(data):
@@ -203,10 +204,16 @@ init python:
                     line = ""
                     break
 
-                # Backslash/newline.
-                if c == "\\" and data[pos+1] == "\n":
-                    pos += 2
-                    line += "\\\n"
+                # Backslash/newline, where the newline may be a Windows one.
+                for continuation in ("\\\n", "\\\r\n"):
+                    if data.startswith(continuation, pos):
+                        break
+                else:
+                    continuation = ""
+
+                if continuation:
+                    pos += len(continuation)
+                    line += continuation
                     continue
 
                 # Parenthesis.
@@ -218,7 +225,7 @@ init python:
 
                 # Comments.
                 if c == '#':
-                    while data[pos] != '\n':
+                    while pos < len(data) and data[pos] != '\n':
                         line += data[pos]
                         pos += 1
 
@@ -279,9 +286,12 @@ init python:
 
         filename = os.path.join(project.current.path, "game/options.rpy")
 
-        with codecs.open(filename + ".new", "wb", "utf-8") as out:
+        # Read before the new file is created, so that a failure to read doesn't leave it behind.
+        lines = list_logical_lines(filename)
 
-            for l in list_logical_lines(filename):
+        with open(filename + ".new", "w", encoding="utf-8", newline="") as out:
+
+            for l in lines:
 
                 m = re.match(r'    theme.(\w+)\(', l)
                 if (not changed) and m and (m.group(1) in theme_data.THEME_FUNCTIONS):
@@ -309,7 +319,7 @@ init python:
         changed = False
 
         try:
-            with codecs.open(filename + ".new", "wb", "utf-8") as out:
+            with open(filename + ".new", "w", encoding="utf-8", newline="") as out:
                 lines = list_logical_lines(filename)
 
                 lines = theme_data.THEME_SCREEN_OPERATIONS[current_theme](lines)

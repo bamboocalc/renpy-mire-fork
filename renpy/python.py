@@ -34,6 +34,7 @@ import copyreg
 import importlib.util
 import marshal
 import os
+import re
 import sys
 import types
 import warnings
@@ -460,9 +461,12 @@ def find_starred_match_patterns(node):
 
 
 class WrapNode(ast.NodeTransformer):
-    def __init__(self):
+    def __init__(self, hide: bool = False):
         # Do we call `renpy.pyanalysis.import_from` when importing stuff?
         self.call_import_from = True
+
+        # Is this a hide block?
+        self.hide = hide
 
     def wrap_generator(self, node):
         """
@@ -714,13 +718,13 @@ class WrapNode(ast.NodeTransformer):
 
         return node
 
-    def visit_ImportFrom(self, node):
-        if not self.call_import_from:
-            return node
+    # Without this, imports in an async function would be treated as the store's.
+    visit_AsyncFunctionDef = visit_FunctionDef
 
-        namespace = node.module
-        if namespace.startswith("store"):
-            namespace = namespace[6:]
+    def visit_ImportFrom(self, node):
+        # In a class, function, or hide block, the import binds a name that isn't a store variable.
+        if self.hide or not self.call_import_from:
+            return node
 
         names = [(alias.name, alias.asname or alias.name) for alias in node.names]
 
@@ -732,7 +736,22 @@ class WrapNode(ast.NodeTransformer):
         args = []
 
         # name of the module we're importing from
-        args.append(ast.Constant(namespace))
+        if node.level:
+            # A relative import is resolved against the package of the globals it runs in, known only then.
+            # resolve_import finds those globals itself, as the import may have rebound any name used here.
+            resolve_import = ast.Attribute(
+                value=ast.Attribute(
+                    value=ast.Name(id="_renpy_exports", ctx=ast.Load()), attr="pyanalysis", ctx=ast.Load()
+                ),
+                attr="resolve_import",
+                ctx=ast.Load(),
+            )
+
+            relative_name = ast.Constant("." * node.level + (node.module or ""))
+
+            args.append(ast.Call(func=resolve_import, args=[relative_name], keywords=[]))
+        else:
+            args.append(ast.Constant(node.module))
 
         # name of the module we're importing into
         args.append(ast.Name(id="__name__", ctx=ast.Load()))
@@ -749,9 +768,6 @@ class WrapNode(ast.NodeTransformer):
         rv.append(ast.Expr(value=ast.Call(func=renpy_pyanalysis_import_from, args=args, keywords=[])))
 
         return rv
-
-
-wrap_node = WrapNode()
 
 
 def wrap_hide(tree):
@@ -773,16 +789,55 @@ _execute_python_hide()
     tree.body = hide.body
 
 
+PARSE_FILENAME = "/dev/null/<script python>"
+"""
+The filename py_compile gives Python when it parses source. While it parses, Python reads the file it is told the
+source is from, at line numbers that count from the start of the source rather than of the file, and uses that
+unrelated line to place errors and to show warnings. This is a name that can't be opened: nothing is inside
+/dev/null, and where there is no such path, as on Windows, the name itself is not a valid one.
+"""
+
+
+def get_source_line(source: str, lineno: int) -> str | None:
+    """
+    Returns line `lineno` of `source`, counting lines from 1 as Python's parser does, or None if there is no
+    such line. str.splitlines can't be used for this, as it also ends lines at form feeds and at several
+    Unicode separators, which the parser leaves inside the line.
+    """
+
+    lines = re.split(r"\r\n|\r|\n", source)
+
+    # What follows a final newline is not a line.
+    if lines[-1] == "":
+        lines.pop()
+
+    if 1 <= lineno <= len(lines):
+        return lines[lineno - 1]
+
+    return None
+
+
 @contextlib.contextmanager
-def save_warnings():
+def save_warnings(filename: str, line_delta: int, source: str):
     """
     A context manager that captures warnings issued during compilation.
+
+    A warning Python gives while it parses `source`, which it does under PARSE_FILENAME, has a line number
+    within the source. It is recorded as being in `filename`, `line_delta` lines further down, and is shown
+    with its line of the source.
     """
 
     pending_warnings: list[tuple[str, int, str]] = []
 
-    def showwarning(message, category, filename, lineno, file=None, line=None):
-        pending_warnings.append((filename, lineno, warnings.formatwarning(message, category, filename, lineno, line)))
+    def showwarning(message, category, warning_filename, lineno, file=None, line=None):
+        if warning_filename == PARSE_FILENAME:
+            line = get_source_line(source, lineno)
+            warning_filename = filename
+            lineno += line_delta
+
+        pending_warnings.append(
+            (warning_filename, lineno, warnings.formatwarning(message, category, warning_filename, lineno, line))
+        )
 
     old = warnings.showwarning
 
@@ -813,7 +868,7 @@ class CompileCache:
     swapped every utter_restart.
     """
 
-    BYTECODE_VERSION = 1
+    BYTECODE_VERSION = 2
     "The version of the bytecode cache."
 
     OLD_BYTECODE_FILE: Final = "cache/bytecode.rpyb"
@@ -867,7 +922,7 @@ class CompileCache:
         Loads the bytecode cache.
         """
 
-        if renpy.game.args.compile_python:
+        if renpy.game.args.compile_python or getattr(renpy.game.args, "minify_output", None):
             return
 
         try:
@@ -895,8 +950,14 @@ class CompileCache:
         if not self.bytecode_dirty:
             return
 
+        minify_output = getattr(renpy.game.args, "minify_output", None)
+
         try:
-            fn = renpy.loader.get_path(CompileCache.BYTECODE_FILE)
+            if minify_output:
+                fn = os.path.join(minify_output, CompileCache.BYTECODE_FILE)
+                os.makedirs(os.path.dirname(fn), exist_ok=True)
+            else:
+                fn = renpy.loader.get_path(CompileCache.BYTECODE_FILE)
 
             with open(fn, "wb") as f:
                 data = (
@@ -907,11 +968,12 @@ class CompileCache:
         except Exception:
             pass
 
-        fn = renpy.loader.get_path(CompileCache.OLD_BYTECODE_FILE)
-        try:
-            os.unlink(fn)
-        except Exception:
-            pass
+        if not minify_output:
+            fn = renpy.loader.get_path(CompileCache.OLD_BYTECODE_FILE)
+            try:
+                os.unlink(fn)
+            except Exception:
+                pass
 
     def reload(self):
         self.old_compile_cache = self.new_compile_cache
@@ -1160,8 +1222,10 @@ def py_compile(
     if mode == "eval" and not ast_node:
         # If possible, compute the value of immutable literals.
         try:
-            with save_warnings() as warnings:
-                rv = ast.literal_eval(source)
+            with save_warnings(filename, lineno - 1, source) as warnings:
+                # ast.literal_eval parses a string under a name of its own, and without leading whitespace.
+                literal = compile(source.lstrip(" \t"), PARSE_FILENAME, "eval", ast.PyCF_ONLY_AST | flags, True)
+                rv = ast.literal_eval(literal)
                 if is_immutable_value(rv):
                     rv = ("literal", rv)
                     compile_cache.put(key, rv, warnings)
@@ -1171,6 +1235,9 @@ def py_compile(
 
     line_offset = lineno - 1
 
+    # True once the locations in the tree are those in the file, rather than those in source.
+    located = False
+
     try:
         if mode == "hide":
             py_mode = "exec"
@@ -1179,15 +1246,15 @@ def py_compile(
 
         tree: Any = None
 
-        with save_warnings() as warnings:
+        with save_warnings(filename, lineno - 1, source) as warnings:
             try:
-                tree = compile(source, filename, py_mode, ast.PyCF_ONLY_AST | flags, True)
+                tree = compile(source, PARSE_FILENAME, py_mode, ast.PyCF_ONLY_AST | flags, True)
 
             except SyntaxError:
                 handled = False
                 try:
                     fixed_source = renpy.compat.fixes.fix_tokens(source)
-                    tree = compile(fixed_source, filename, py_mode, ast.PyCF_ONLY_AST | flags, True)
+                    tree = compile(fixed_source, PARSE_FILENAME, py_mode, ast.PyCF_ONLY_AST | flags, True)
                     handled = True
                 except Exception:
                     pass
@@ -1199,7 +1266,7 @@ def py_compile(
             if indented:
                 tree.body = tree.body[0].body
 
-            tree = wrap_node.visit(tree)
+            tree = WrapNode(hide=mode == "hide").visit(tree)
 
             if mode == "hide":
                 wrap_hide(tree)
@@ -1212,6 +1279,7 @@ def py_compile(
             )
 
             line_offset = 0
+            located = True
 
             if ast_node:
                 return tree.body
@@ -1238,13 +1306,34 @@ def py_compile(
         return rv
 
     except SyntaxError as e:
-        try:
-            e.text = source.splitlines()[e.lineno - 1]
-        except Exception:
-            pass
+        source_lineno = e.lineno
+
+        if located and e.lineno is not None:
+            # The error is located in the file. Its offsets are moved back to where they are in the line of
+            # source, which becomes its text, as they are for an error found before the tree was located.
+            source_lineno = e.lineno - (lineno - 1)
+            source_end_lineno = source_lineno if e.end_lineno is None else e.end_lineno - (lineno - 1)
+
+            if e.offset:
+                e.offset -= first_line_column_delta if source_lineno == 1 else rest_line_column_delta
+
+            if e.end_offset:
+                e.end_offset -= first_line_column_delta if source_end_lineno == 1 else rest_line_column_delta
+
+        if source_lineno is not None:
+            text = get_source_line(source, source_lineno)
+
+            if text is not None:
+                e.text = text
+
+        if e.filename is None or e.filename == PARSE_FILENAME:
+            e.filename = filename
 
         if e.lineno is not None:
             e.lineno += line_offset
+
+        if e.end_lineno is not None:
+            e.end_lineno += line_offset
 
         raise
 

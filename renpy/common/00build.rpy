@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -232,6 +232,10 @@ init -1500 python in build:
         ("**/ehthumbs.db", None),
         ("**/ehthumbs_vista.db", None),
         ("**/$RECYCLE.BIN", None),
+        ("**/__pycache__/**.{}.pyc".format(sys.implementation.cache_tag), "all"),
+        ("**/__pycache__/**", None),
+        ("**/__pycache__", "all"),
+        ("**.pyo", None),
         ("**", "all")
         ])
 
@@ -561,6 +565,9 @@ init -1500 python in build:
         if "_ssl" not in sys.modules:
             excludes.extend([
                 ( "lib/**/_ssl.*", None),
+
+                # The OpenSSL TLS library, which only _ssl uses. (hashlib uses libcrypto.)
+                ( "lib/**/libssl*", None),
             ])
 
         if game_only_update:

@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -513,7 +513,7 @@ fix_dlc("renios", "renios")
         This manages the process of building distributions.
         """
 
-        def __init__(self, project, destination=None, reporter=None, packages=None, build_update=True, open_directory=False, noarchive=False, packagedest=None, report_success=True, scan=True, macapp=None, force_format=None, files_filter=None, web_transform_renpy=False):
+        def __init__(self, project, destination=None, reporter=None, packages=None, build_update=True, open_directory=False, noarchive=False, packagedest=None, report_success=True, scan=True, macapp=None, force_format=None, files_filter=None, web_transform_renpy=False, minify_market=False):
             """
             Distributes `project`.
 
@@ -565,6 +565,15 @@ fix_dlc("renios", "renios")
 
             # Should the web transform be applied to the renpy/ directory?
             self.web_transform_renpy = web_transform_renpy
+
+            # Market build minification state.
+            self.minify_market = minify_market
+            self.use_market_minify = False
+            self.market_overrides = { }
+            self.market_replacements = { }
+            self.market_excludes = set()
+            self.market_compiled_files = { }
+            self.market_archived_names = set()
 
             # A map from a package to a unique update version hash.
             self.update_versions = { }
@@ -705,6 +714,10 @@ fix_dlc("renios", "renios")
                 self.build_update = False
 
             self.scan_and_classify(project.path, build["base_patterns"])
+
+            self.use_market_minify = self.minify_market and any(p["name"] == "market" for p in build_packages)
+            if self.use_market_minify:
+                self.prepare_market_minify(build["archives"], noarchive)
 
             if noarchive:
                 self.ignore_archives(build['archives'])
@@ -1463,7 +1476,160 @@ fix_dlc("renios", "renios")
 
             return fl
 
-        def prepare_file_list(self, format, file_lists):
+        def _is_included_by_patterns(self, name, patterns):
+            """
+            Returns True if `name` matches a non-None pattern in `patterns`.
+            """
+
+            for pattern, file_list in patterns:
+                if match(name, pattern):
+                    return file_list is not None
+
+            return False
+
+        def prepare_market_minify(self, archives, noarchive):
+            """
+            Compiles minified slot-2-only .rpyc files and caches, minifies
+            game/**.py modules, records raw script exclusions, and rebuilds
+            only the .rpa archives containing affected files — all inside
+            project.tmp so the project directory and non-market packages are
+            untouched.
+            """
+
+            import py_compile
+            import renpy.minify
+
+            market_compiled = self.temp_filename("market-compiled")
+            if os.path.isdir(market_compiled):
+                shutil.rmtree(market_compiled)
+            os.makedirs(market_compiled)
+
+            self.reporter.info(_("Minifying and compiling scripts for market build..."))
+            self.project.launch(
+                [ "compile", "--keep-orphan-rpyc", "--minify-output", market_compiled ],
+                wait=True,
+                json_dump=False,
+            )
+
+            for root, _dirs, files in os.walk(market_compiled):
+                for fn in files:
+                    full_path = os.path.join(root, fn)
+                    rel_posix = os.path.relpath(full_path, market_compiled).replace("\\", "/")
+                    archive_name = "game/" + rel_posix
+                    self.market_overrides[archive_name] = full_path
+                    self.market_compiled_files[archive_name] = full_path
+
+            market_py = self.temp_filename("market-py")
+            if os.path.isdir(market_py):
+                shutil.rmtree(market_py)
+
+            for fl in self.file_lists.values():
+                for f in fl:
+                    if f.directory or not f.path:
+                        continue
+
+                    if not f.name.startswith("game/"):
+                        continue
+
+                    if f.name.endswith(".py") and not f.name.endswith("_ren.py") and not f.name.endswith(".rpe.py"):
+                        if f.name not in self.market_overrides and f.name not in self.market_replacements:
+                            dst = os.path.join(market_py, f.name)
+                            pyc_name = f.name + "c"
+                            pyc_dst = dst + "c"
+                            rel_dfile = f.name[len("game/"):]
+                            try:
+                                renpy.minify.compile_minified_python_file(
+                                    f.path,
+                                    pyc_dst,
+                                    dfile=rel_dfile,
+                                    minified_py_path=dst,
+                                )
+                            except (py_compile.PyCompileError, SyntaxError, ValueError, OSError):
+                                if not os.path.exists(dst):
+                                    renpy.minify.minify_python_file(f.path, dst)
+                                self.market_overrides[f.name] = dst
+                            else:
+                                self.market_replacements[f.name] = (pyc_name, pyc_dst)
+                                self.market_overrides[pyc_name] = pyc_dst
+                                dir_name, base_name = f.name.rsplit("/", 1)
+                                stem = base_name[:-3]
+                                if sys.implementation.cache_tag:
+                                    self.market_excludes.add(
+                                        f"{dir_name}/__pycache__/{stem}.{sys.implementation.cache_tag}.pyc"
+                                    )
+
+                    elif f.name.endswith((".rpy", "_ren.py", ".rpym")):
+                        if f.name.endswith("_ren.py"):
+                            compiled_name = f.name[:-7] + ".rpyc"
+                        else:
+                            compiled_name = f.name + "c"
+
+                        if compiled_name in self.market_overrides:
+                            self.market_excludes.add(f.name)
+
+            if not noarchive:
+                market_archives = self.temp_filename("market-archives")
+                if os.path.isdir(market_archives):
+                    shutil.rmtree(market_archives)
+
+                for arcname, _file_list in archives:
+                    entries = self.file_lists[arcname]
+                    if not entries:
+                        continue
+
+                    affected = False
+                    for entry in entries:
+                        if entry.directory:
+                            continue
+                        self.market_archived_names.add(entry.name)
+                        if (
+                            entry.name in self.market_overrides
+                            or entry.name in self.market_excludes
+                            or entry.name in self.market_replacements
+                        ):
+                            affected = True
+
+                    if not affected:
+                        continue
+
+                    kept = [ ]
+                    seen_arc_names = set()
+                    for entry in entries:
+                        if entry.directory or entry.name in self.market_excludes:
+                            continue
+                        if entry.name in self.market_replacements:
+                            arc_entry_name, src_path = self.market_replacements[entry.name]
+                        else:
+                            arc_entry_name = entry.name
+                            src_path = self.market_overrides.get(entry.name, entry.path)
+                        if arc_entry_name in seen_arc_names or arc_entry_name in self.market_excludes:
+                            continue
+                        seen_arc_names.add(arc_entry_name)
+                        self.market_archived_names.add(arc_entry_name)
+                        kept.append((arc_entry_name, src_path))
+
+                    arcfn = arcname + ".rpa"
+                    if not kept:
+                        self.market_excludes.add("game/" + arcfn)
+                        continue
+
+                    arcpath = os.path.join(market_archives, arcfn)
+                    arc_dir = os.path.dirname(arcpath)
+                    if arc_dir:
+                        os.makedirs(arc_dir, exist_ok=True)
+
+                    af = archiver.Archive(arcpath)
+                    total = len(kept)
+                    for i, (arc_entry_name, src_path) in enumerate(kept):
+                        self.reporter.progress(_("Archiving minified market files..."), i, total)
+                        name = "/".join(arc_entry_name.split("/")[1:])
+                        af.add(name, src_path)
+                    self.reporter.progress_done()
+                    af.close()
+
+                    self.market_overrides["game/" + arcfn] = arcpath
+
+        def prepare_file_list(self, format, file_lists, market_minified=False):
             """
             Prepares a master list of files, given the format and file lists.
             This also takes care of the mac transforms, and signing the app
@@ -1471,13 +1637,51 @@ fix_dlc("renios", "renios")
             """
 
             macapp = (format in { "app-zip", "app-directory", "app-dmg" })
-            key = (macapp, tuple(file_lists))
+            key = (macapp, market_minified, tuple(file_lists))
 
             if key in self.file_list_cache:
                 return self.file_list_cache[key].copy()
 
             fl = FileList.merge([ self.file_lists[i] for i in file_lists ])
             fl = fl.copy()
+
+            if market_minified:
+                filtered = FileList()
+                seen_names = set()
+
+                for f in fl:
+                    if f.name in self.market_excludes:
+                        continue
+
+                    if (not f.directory) and (f.name in self.market_replacements):
+                        new_name, new_path = self.market_replacements[f.name]
+                        if (
+                            new_name not in seen_names
+                            and new_name not in self.market_archived_names
+                            and new_name not in self.market_excludes
+                        ):
+                            filtered.append(File(new_name, new_path, False, f.executable))
+                            seen_names.add(new_name)
+                        continue
+
+                    if f.name in seen_names:
+                        continue
+
+                    if (not f.directory) and (f.name in self.market_overrides):
+                        f.path = self.market_overrides[f.name]
+
+                    filtered.append(f)
+                    seen_names.add(f.name)
+
+                for name, path in self.market_compiled_files.items():
+                    if name in seen_names or name in self.market_archived_names or name in self.market_excludes:
+                        continue
+                    if self._is_included_by_patterns(name, self.build["base_patterns"]):
+                        filtered.append(File(name, path, False, False))
+                        seen_names.add(name)
+
+                fl = filtered
+
             fl.sort()
 
             if self.build.get("exclude_empty_directories", True):
@@ -1564,7 +1768,7 @@ fix_dlc("renios", "renios")
             if self.packagedest:
                 path = self.packagedest
 
-            fl = self.prepare_file_list(format, file_lists)
+            fl = self.prepare_file_list(format, file_lists, market_minified=(variant == "market" and self.use_market_minify))
 
             # Write the update information.
             update_files = [ ]
@@ -1838,6 +2042,7 @@ fix_dlc("renios", "renios")
         ap.add_argument("--no-archive", action="store_true", help="If given, files will not be added to archives.")
         ap.add_argument("--macapp", default=None, action="store", help="If given, the path to a signed and notarized mac app.")
         ap.add_argument("--format", default=None, action="store", help="The format of package to build.")
+        ap.add_argument("--minify-market", action="store_true", default=False, help="Minify scripts and Python modules for the market package.")
 
         ap.add_argument("project", help="The path to the project directory.")
 
@@ -1850,7 +2055,7 @@ fix_dlc("renios", "renios")
         else:
             packages = None
 
-        Distributor(p, destination=args.destination, reporter=TextReporter(), packages=packages, build_update=args.build_update, noarchive=args.no_archive, packagedest=args.packagedest, macapp=args.macapp, force_format=args.format)
+        Distributor(p, destination=args.destination, reporter=TextReporter(), packages=packages, build_update=args.build_update, noarchive=args.no_archive, packagedest=args.packagedest, macapp=args.macapp, force_format=args.format, minify_market=args.minify_market)
 
         return False
 
@@ -1913,6 +2118,7 @@ label distribute:
             packages=data['packages'],
             build_update=data['build_update'],
             open_directory=True,
+            minify_market=data.get('minify_market', False),
             )
 
 

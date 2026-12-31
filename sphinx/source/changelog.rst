@@ -84,6 +84,12 @@ Reading a configuration variable that doesn't exist, or setting one after init, 
 raising an error. When the name is misspelled, the error message suggests the closest documented configuration
 variable.
 
+Lint's Orphan Translations heading shows how many files have orphan translations, so it's easier to track the files
+left to fix after each run.
+
+:func:`renpy.load_string` and the console report a syntax error in the Python of the script they are given, and
+load nothing, instead of failing when that Python is run.
+
 
 .. _renpy-8.6.3:
 

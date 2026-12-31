@@ -300,7 +300,8 @@ def scoped_eval(expr: str, store: str = "store") -> Any:
 
 def scoped_exec(source: str, hide: bool = False, store: str = "store") -> None:
     """
-    Executes Python bytecode in the current test scope.
+    Compiles `source` as script Python, so that it gets the same rewriting as Python in a game's script, and
+    executes it in the current test scope.
 
     If `hide` is True, the executed code will not be visible in the store.
     """
@@ -309,13 +310,15 @@ def scoped_exec(source: str, hide: bool = False, store: str = "store") -> None:
     old_keys = set(scope.keys())
     globals = renpy.python.store_dicts[store]
 
-    # code = renpy.ast.PyCode(source, mode="hide" if hide else "exec")
+    code = renpy.python.py_compile(dedent(source), "hide" if hide else "exec")
+
     if hide:
-        # Hidden code still sees the test parameters and loop variables, but keeps its own names.
-        renpy.python.py_exec_bytecode(dedent(source), globals=globals, locals=dict(scope))
+        # Hidden code runs in its own function scope while still seeing test parameters and loop variables.
+        exec_globals = {**globals, **scope} if scope else globals
+        renpy.python.py_exec_bytecode(code, True, globals=exec_globals)
         return
 
-    renpy.python.py_exec_bytecode(dedent(source), globals=globals, locals=scope)
+    renpy.python.py_exec_bytecode(code, False, globals=globals, locals=scope)
 
     new_keys = set(scope.keys()) - old_keys
     for key in new_keys:

@@ -82,6 +82,7 @@ if typing.TYPE_CHECKING:
     from . import image as image
     from . import imagelike as imagelike
     from . import imagemap as imagemap
+    from . import ime as ime
     from . import joystick as joystick
     from . import layout as layout
     from . import matrix as matrix

@@ -158,7 +158,7 @@ class Script:
         # If recompiling everything, remove orphan .rpyc files.
         # Otherwise, will fail in case orphan .rpyc have same
         # labels as in other scripts (usually happens on script rename).
-        if renpy.game.args.compile and not renpy.game.args.keep_orphan_rpyc:
+        if renpy.game.args.compile and not renpy.game.args.keep_orphan_rpyc and not getattr(renpy.game.args, "minify_output", None):
             self.clean_script_files()
 
             # Reindex files so that .rpyc's are cleared out.
@@ -213,6 +213,9 @@ class Script:
         self.backup_list = []
 
         if os.environ.get("RENPY_DISABLE_BACKUPS", "") == "I take responsibility for this.":
+            return
+
+        if getattr(renpy.game.args, "minify_output", None):
             return
 
         if not self.loaded_rpy:
@@ -565,32 +568,58 @@ class Script:
             A unicode string to be loaded.
 
         Return the list of statements making up the root block, and a
-        list of init statements that need to be run.
+        list of init statements that need to be run. If the script has
+        errors, including syntax errors in its Python, nothing is added to
+        the game, (None, None) is returned, and the errors are left for
+        renpy.parser.get_parse_errors to return.
+
+        Dialogue in the string that is given, with the id clause, the
+        translation identifier of a line already in the game is not an error,
+        though it is one in a script file.
         """
 
-        expressions = renpy.parser.parsed_expressions
+        # Only the Python and the expressions of this string are compiled, so that an error in something lexed
+        # or parsed earlier isn't reported as an error in the string. What was waiting to be compiled is kept
+        # for whoever queued it, such as a file being parsed by the statement that loads this string.
+        pending_pycode = self.all_pycode
+        pending_expressions = renpy.parser.parsed_expressions
+        compiler_flags = dict(renpy.python.file_compiler_flags)
+
+        self.all_pycode = []
+        renpy.parser.parsed_expressions = expressions = []
 
         try:
             stmts = renpy.parser.parse(filename, filedata, linenumber=linenumber)
             if stmts is None:
                 return None, None
 
+            # Errors that the parser defers are reported here, as the caller asked for this script alone.
+            renpy.parser.release_deferred_errors()
+
+            if renpy.parser.has_parse_errors():
+                return None, None
+
+            self.assign_names(stmts, filename)
+            self.static_transforms(stmts)
+
+            initcode = []
+
+            stmts = self.finish_load(stmts, initcode, False, expressions=expressions, stop_on_errors=True)
+
+            if stmts is None:
+                # Forget the compiler flags of rpy python statements in the rejected string.
+                renpy.python.file_compiler_flags.clear()
+                renpy.python.file_compiler_flags.update(compiler_flags)
+
+                return None, None
+
+            initcode.sort(key=lambda i: i[0])
+
+            return stmts, initcode
+
         finally:
-            renpy.parser.parsed_expressions = []
-
-        if renpy.parser.get_parse_errors():
-            return None, None
-
-        self.assign_names(stmts, filename)
-        self.static_transforms(stmts)
-
-        initcode = []
-
-        stmts = self.finish_load(stmts, initcode, False, expressions=expressions)
-
-        initcode.sort(key=lambda i: i[0])
-
-        return stmts, initcode
+            renpy.parser.parsed_expressions = pending_expressions
+            self.all_pycode = pending_pycode
 
     def finish_load(
         self,
@@ -599,6 +628,7 @@ class Script:
         check_names=True,
         filename=None,
         expressions: renpy.parser.ExpressionsList | None = None,
+        stop_on_errors: bool = False,
     ):
         """
         Given `stmts`, a list of AST nodes comprising the root block,
@@ -613,6 +643,14 @@ class Script:
         `filename`
             If given, a filename that overrides the filename found inside the
             file.
+
+        `stop_on_errors`
+            If true, the Python in the statements is compiled before their
+            translations are taken, and if there are parse errors once it has
+            been, this returns None without adding the statements to the
+            script or its translations. A translation identifier that is
+            already in the game is then not an error. The caller must have
+            dealt with earlier parse errors, deferred ones included.
 
         Returns a list of statements that corresponds to the top-level block
         in initcode after transformation.
@@ -640,8 +678,21 @@ class Script:
                     else:
                         raise Exception(f"Unknown __future__: {b!r}.")
 
+        if stop_on_errors:
+            self.update_bytecode(expressions)
+            expressions = None
+
+            if renpy.parser.has_parse_errors():
+                return None
+
         # Take the translations.
         self.translator.take_translates(all_stmts)
+
+        if stop_on_errors:
+            # The caller released what was deferred earlier, so this drops only what these translations deferred.
+            # A line given the id of one in the game, such as one loaded a second time, would otherwise be
+            # reported as an error in the next string loaded, even one loaded by a statement that runs below.
+            renpy.parser.deferred_parse_errors.pop("duplicate_id", None)
 
         # Fix the filename for a renamed .rpyc file.
         if filename is not None:
@@ -741,11 +792,14 @@ class Script:
         for _i in range(3):
             f.write(struct.pack("III", 0, 0, 0))
 
-    def write_rpyc_data(self, f, slot, data):
+    def write_rpyc_data(self, f, slot, data, header_index=None):
         """
         Writes data into `slot` of a .rpyc file. The data should be a binary
         string, and is compressed before being written.
         """
+
+        if header_index is None:
+            header_index = slot - 1
 
         f.seek(0, 2)
 
@@ -753,7 +807,7 @@ class Script:
         data = zlib.compress(data, 3)
         f.write(data)
 
-        f.seek(len(RPYC2_HEADER) + 12 * (slot - 1), 0)
+        f.seek(len(RPYC2_HEADER) + 12 * header_index, 0)
         f.write(struct.pack("III", slot, start, len(data)))
 
         f.seek(0, 2)
@@ -873,35 +927,70 @@ class Script:
 
                 self.assign_names(stmts, renpy.lexer.elide_filename(fullfn))
 
-                pickle_data_before_static_transforms = dumps(
-                    (data, stmts),
-                    bad_reduction_name=f"<{fn} rpyc data>",
-                )
+                minify_output = getattr(renpy.game.args, "minify_output", None)
 
-                self.static_transforms(stmts)
+                if minify_output:
+                    self.static_transforms(stmts)
 
-                pickle_data_after_static_transforms = dumps(
-                    (data, stmts),
-                    bad_reduction_name=f"<{fn} transformed rpyc data>",
-                )
+                    if dir != renpy.config.commondir:
+                        renpy.minify.minify_ast(stmts, data.get("expressions"))
 
-                # Parallel testcase projects share the common directory and can parse the same source concurrently.
-                readonly_common = dir == renpy.config.commondir and os.environ.get("RENPY_TEST_READONLY_COMMON") == "1"
-                if not renpy.macapp and not readonly_common:
-                    try:
-                        with open(rpycfn, "wb") as f:
-                            self.write_rpyc_header(f)
-                            self.write_rpyc_data(f, 1, pickle_data_before_static_transforms)
-                            self.write_rpyc_data(f, 2, pickle_data_after_static_transforms)
+                        pickle_data_after_static_transforms = dumps(
+                            (data, stmts),
+                            bad_reduction_name=f"<{fn} minified rpyc data>",
+                        )
 
-                            with open(fullfn, "rb") as fullf:
-                                rpydigest = hashlib.md5(fullf.read() + RPYC_MAGIC).digest()
+                        if fn.endswith("_ren.py"):
+                            rel_compiled = fn[:-7] + ".rpyc"
+                        else:
+                            rel_compiled = fn + "c"
 
-                            self.write_rpyc_md5(f, rpydigest)
-                    except Exception:
-                        import traceback
+                        out_fn = os.path.join(minify_output, rel_compiled)
 
-                        traceback.print_exc()
+                        try:
+                            os.makedirs(os.path.dirname(out_fn), exist_ok=True)
+                            with open(out_fn, "wb") as f:
+                                self.write_rpyc_header(f)
+                                self.write_rpyc_data(f, 2, pickle_data_after_static_transforms, header_index=0)
+
+                                with open(fullfn, "rb") as fullf:
+                                    rpydigest = hashlib.md5(fullf.read() + RPYC_MAGIC).digest()
+
+                                self.write_rpyc_md5(f, rpydigest)
+                        except Exception:
+                            import traceback
+
+                            traceback.print_exc()
+                else:
+                    pickle_data_before_static_transforms = dumps(
+                        (data, stmts),
+                        bad_reduction_name=f"<{fn} rpyc data>",
+                    )
+
+                    self.static_transforms(stmts)
+
+                    pickle_data_after_static_transforms = dumps(
+                        (data, stmts),
+                        bad_reduction_name=f"<{fn} transformed rpyc data>",
+                    )
+
+                    # Parallel testcase projects share the common directory and can parse the same source concurrently.
+                    readonly_common = dir == renpy.config.commondir and os.environ.get("RENPY_TEST_READONLY_COMMON") == "1"
+                    if not renpy.macapp and not readonly_common:
+                        try:
+                            with open(rpycfn, "wb") as f:
+                                self.write_rpyc_header(f)
+                                self.write_rpyc_data(f, 1, pickle_data_before_static_transforms)
+                                self.write_rpyc_data(f, 2, pickle_data_after_static_transforms)
+
+                                with open(fullfn, "rb") as fullf:
+                                    rpydigest = hashlib.md5(fullf.read() + RPYC_MAGIC).digest()
+
+                                self.write_rpyc_md5(f, rpydigest)
+                        except Exception:
+                            import traceback
+
+                            traceback.print_exc()
 
                 self.loaded_rpy = True
 
@@ -1028,7 +1117,8 @@ class Script:
 
             if os.path.exists(rpyfn) and os.path.exists(rpycfn):
                 # Are we forcing a compile?
-                force_compile = renpy.game.args.compile  # type: ignore
+                minify_output = getattr(renpy.game.args, "minify_output", None)
+                force_compile = renpy.game.args.compile and not (minify_output and dir == renpy.config.commondir)  # type: ignore
 
                 # Use the source file here since it'll be loaded if it exists.
                 lastfn = rpyfn
@@ -1089,7 +1179,13 @@ class Script:
         """
         Compiles the PyCode objects in self.all_pycode, updating the
         cache. Clears out self.all_pycode.
+
+        A syntax error is added to the parse errors once, even when the same Python is compiled both as an
+        expression the parser recorded and as the code of a statement.
         """
+
+        # The file, line, and source of each expression whose syntax error has been reported.
+        reported: set[tuple[str, int, str]] = set()
 
         if expressions is not None:
             for expr, context in expressions:
@@ -1118,6 +1214,7 @@ class Script:
                     )
 
                     renpy.parser.parse_errors.append(pem.message)
+                    reported.add((expr.filename, expr.linenumber, str(expr)))
 
         # Update all of the PyCode objects in the system with the loaded
         # bytecode.
@@ -1135,16 +1232,32 @@ class Script:
                 )
 
             except SyntaxError as e:
+                # A dollar-line, for one, is both an expression and the code of its statement.
+                if (i.filename, i.linenumber, str(i.source)) in reported:
+                    continue
+
                 assert e.filename is not None
                 assert e.lineno is not None
+
+                # The offsets are into the text of the error, the Python as it was written. ParseError takes
+                # them as offsets into the script, which in a _ren.py file is indented further than the Python.
+                offset = e.offset
+                end_offset = e.end_offset
+
+                if offset is not None:
+                    offset += renpy.error.get_ren_py_indent(e.filename, e.lineno)
+
+                if end_offset is not None:
+                    end_offset += renpy.error.get_ren_py_indent(e.filename, e.end_lineno or e.lineno)
+
                 pem = renpy.parser.ParseError(
                     e.msg,
                     e.filename,
                     e.lineno,
-                    e.offset + i.col_offset,
+                    offset,
                     e.text,
                     e.end_lineno,
-                    e.end_offset + i.col_offset,
+                    end_offset,
                 )
 
                 renpy.parser.parse_errors.append(pem.message)

@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -149,6 +149,7 @@ init python in project:
             data.setdefault("packages", [ "pc", "mac" ])
             data.setdefault("add_from", True)
             data.setdefault("force_recompile", True)
+            data.setdefault("minify_market", False)
             data.setdefault("android_build", "Release")
             data.setdefault("tutorial", False)
 
@@ -260,7 +261,7 @@ init python in project:
             self.make_tmp()
             return os.path.join(self.tmp, filename)
 
-        def launch(self, args=[], wait=False, env={}):
+        def launch(self, args=[], wait=False, env={}, json_dump=True):
             """
             Launches the project.
 
@@ -273,6 +274,9 @@ init python in project:
 
             `env`
                 Additional variables to include in the environment.
+
+            `json_dump`
+                If true, appends the json dump arguments.
             """
 
             self.make_tmp()
@@ -306,14 +310,15 @@ init python in project:
             cmd.extend(args)
 
             # Add flags to dump game info.
-            cmd.append("--json-dump")
-            cmd.append(self.get_dump_filename())
+            if json_dump:
+                cmd.append("--json-dump")
+                cmd.append(self.get_dump_filename())
 
-            if persistent.navigate_private:
-                cmd.append("--json-dump-private")
+                if persistent.navigate_private:
+                    cmd.append("--json-dump-private")
 
-            if persistent.navigate_library:
-                cmd.append("--json-dump-common")
+                if persistent.navigate_library:
+                    cmd.append("--json-dump-common")
 
             cmd.append("--errors-in-editor")
 

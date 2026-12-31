@@ -2828,10 +2828,18 @@ def save_cache():
     if renpy.macapp:
         return
 
+    minify_output = getattr(renpy.game.args, "minify_output", None)
+
     try:
         data = zlib.compress(dumps(scache), 3)
 
-        with open(renpy.loader.get_path(CACHE_FILENAME), "wb") as f:
+        if minify_output:
+            fn = os.path.join(minify_output, CACHE_FILENAME)
+            os.makedirs(os.path.dirname(fn), exist_ok=True)
+        else:
+            fn = renpy.loader.get_path(CACHE_FILENAME)
+
+        with open(fn, "wb") as f:
             f.write(renpy.game.script.digest.digest())
             f.write(data)
     except Exception:

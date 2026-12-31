@@ -24,6 +24,10 @@ from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, r
 
 
 import builtins
+import importlib.util
+import os
+import sys
+from typing import Any
 
 import renpy
 from renpy.python import py_compile
@@ -255,6 +259,35 @@ def pure(fn):
     return fn
 
 
+def resolve_import(name: str) -> str:
+    """
+    Returns the absolute name of the module a relative import of `name` (such as "." or "..other") refers to,
+    when made by the module-level code that calls this. This is called by code compiled from
+    `from . import name` statements, after the import has succeeded, to give import_from the module's name.
+
+    The package is found in the caller's globals as Python's import statement finds it: `__package__`, then the
+    parent of `__spec__`, then `__name__`, less its last component when the globals have no `__path__`. The
+    globals are taken from the caller's frame, since script Python is free to give `globals` another meaning.
+    """
+
+    module_globals: dict[str, Any] = sys._getframe(1).f_globals
+
+    package = module_globals.get("__package__")
+
+    if package is None:
+        spec = module_globals.get("__spec__")
+
+        if spec is not None:
+            package = spec.parent
+        else:
+            package = module_globals["__name__"]
+
+            if "__path__" not in module_globals:
+                package = package.rpartition(".")[0]
+
+    return importlib.util.resolve_name(name, package)
+
+
 def import_from(from_module_name, in_module_name, *names):
     """
     This function is called after each `from from_module import name` statement,
@@ -264,19 +297,17 @@ def import_from(from_module_name, in_module_name, *names):
 
     `names` are 2-tuples of `(original name, imported as name)`.
     """
-    if from_module_name.startswith("store."):
-        from_module_name = from_module_name[6:]
-
-    if in_module_name.startswith("store."):
-        in_module_name = in_module_name[6:]
+    # Constants are named relative to the default store, so its own variables have no prefix.
+    from_prefix = "" if from_module_name == "store" else from_module_name.removeprefix("store.") + "."
+    in_prefix = "" if in_module_name == "store" else in_module_name.removeprefix("store.") + "."
 
     for name, asname in names:
-        from_fullname = f"{from_module_name}.{name}"
+        from_fullname = f"{from_prefix}{name}"
 
         if from_fullname in not_constants:
             continue
 
-        imported_fullname = f"{in_module_name}.{asname}"
+        imported_fullname = f"{in_prefix}{asname}"
 
         if from_fullname in pure_functions:
             pure(imported_fullname)
@@ -967,10 +998,18 @@ def save_cache():
     if renpy.macapp:
         return
 
+    minify_output = getattr(renpy.game.args, "minify_output", None)
+
     try:
         data = zlib.compress(dumps(new_ccache, True), 3)
 
-        with open(renpy.loader.get_path(CACHE_FILENAME), "wb") as f:
+        if minify_output:
+            fn = os.path.join(minify_output, CACHE_FILENAME)
+            os.makedirs(os.path.dirname(fn), exist_ok=True)
+        else:
+            fn = renpy.loader.get_path(CACHE_FILENAME)
+
+        with open(fn, "wb") as f:
             f.write(data)
     except Exception:
         pass

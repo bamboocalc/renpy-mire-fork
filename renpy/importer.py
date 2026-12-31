@@ -19,18 +19,22 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-from typing import Iterable, Literal, NamedTuple, overload
+import importlib.abc
+import importlib.machinery
+import importlib.resources.abc
+import importlib.util
+import io
+import marshal
+import os
+import pathlib
+import struct
+import sys
+import types
+import unicodedata
+from collections.abc import Callable
+from typing import NamedTuple
 
 import renpy
-import sys
-import io
-import time
-import pathlib
-import importlib.machinery
-import importlib.abc
-import importlib.util
-import importlib.resources.abc
-
 from renpy.loader import TreeEntry
 
 PREFER_LOADER: bool = False
@@ -140,6 +144,27 @@ class RenpyResourceReader(importlib.resources.abc.TraversableResources):
         return rv
 
 
+# Bytecode helpers
+
+
+def _get_pycache_suffix() -> str | None:
+    cache_tag = sys.implementation.cache_tag
+    if not cache_tag:
+        return None
+
+    if sys.flags.optimize:
+        return f".{cache_tag}.opt-{sys.flags.optimize}.pyc"
+
+    return f".{cache_tag}.pyc"
+
+
+def _get_check_hash_based_pycs() -> str:
+    # Imported lazily so renpy.Backup does not try to pickle a built-in module.
+    import _imp
+
+    return getattr(_imp, "check_hash_based_pycs", "default")
+
+
 # Module Loading
 class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
     """
@@ -171,45 +196,8 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         filename: str
         is_package: bool
         is_namespace: bool
-
-    def _visit_dir(self, *path: str, files: Iterable[str]):
-        dir_to_fn: dict[str, list[str]] = {}
-
-        seen_init = False
-        prefix = ""
-        if path:
-            prefix += "/".join(path) + "/"
-
-        for fn in files:
-            if "/" in fn:
-                top_directory, _, fn = fn.partition("/")
-                if top_directory not in dir_to_fn:
-                    dir_to_fn[top_directory] = []
-
-                dir_to_fn[top_directory].append(fn)
-                continue
-
-            mod_name = ".".join(path)
-            if path and fn == "__init__.py":
-                seen_init = True
-                is_package = True
-            else:
-                if mod_name:
-                    mod_name += "." + fn[:-3]
-                else:
-                    mod_name = fn[:-3]
-
-                is_package = False
-
-            mod_info = RenpyImporter._ModuleInfo(prefix + fn, is_package, False)
-
-            yield mod_name, mod_info
-
-        if path and not seen_init:
-            yield ".".join(path), RenpyImporter._ModuleInfo(prefix, True, True)
-
-        for add_dir, files in dir_to_fn.items():
-            yield from self._visit_dir(*path, add_dir, files=files)
+        source_filename: str | None = None
+        bytecode_filenames: tuple[str, ...] = ()
 
     def _cache_entries(self) -> dict[str, _ModuleInfo]:
         if self._finder_cache is not None:
@@ -218,12 +206,78 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         if not renpy.loader.game_files:
             renpy.loader.scandirfiles()
 
-        self._finder_cache = dict(
-            self._visit_dir(
-                files=(fn for _, fn in renpy.loader.game_files if fn.endswith(".py") if not fn.endswith("_ren.py"))
-            )
-        )
-        return self._finder_cache
+        pycache_suffix = _get_pycache_suffix()
+        sources: dict[tuple[str, str], str] = {}
+        pycache_pycs: dict[tuple[str, str], str] = {}
+        sibling_pycs: dict[tuple[str, str], str] = {}
+
+        for _, fn in renpy.loader.game_files:
+            dir_path, _, basename = fn.rpartition("/")
+            dir_parts = dir_path.split("/") if dir_path else []
+
+            if fn.endswith(".py") and not fn.endswith("_ren.py"):
+                if "__pycache__" in dir_parts:
+                    continue
+                stem = basename[:-3]
+                if stem:
+                    sources[(dir_path, stem)] = fn
+            elif (
+                pycache_suffix is not None
+                and dir_parts
+                and dir_parts[-1] == "__pycache__"
+                and "__pycache__" not in dir_parts[:-1]
+            ):
+                if basename.endswith(pycache_suffix):
+                    stem = basename[: -len(pycache_suffix)]
+                    if stem and not stem.endswith("_ren") and "." not in stem:
+                        parent_dir = "/".join(dir_parts[:-1])
+                        pycache_pycs[(parent_dir, stem)] = fn
+            elif fn.endswith(".pyc") and not fn.endswith("_ren.pyc"):
+                if "__pycache__" in dir_parts:
+                    continue
+                stem = basename[:-4]
+                if stem and "." not in stem:
+                    sibling_pycs[(dir_path, stem)] = fn
+
+        # PEP 3147: orphaned __pycache__/*.pyc files do not expose modules or namespaces.
+        all_keys = sources.keys() | sibling_pycs.keys()
+        cache: dict[str, RenpyImporter._ModuleInfo] = {}
+
+        def make_module_info(key: tuple[str, str], is_package: bool) -> RenpyImporter._ModuleInfo:
+            source = sources.get(key)
+            candidates: list[str] = []
+            if source is not None and key in pycache_pycs:
+                candidates.append(pycache_pycs[key])
+            if key in sibling_pycs:
+                candidates.append(sibling_pycs[key])
+            bytecodes = tuple(candidates)
+            primary = source if source is not None else bytecodes[0]
+            return RenpyImporter._ModuleInfo(primary, is_package, False, source, bytecodes)
+
+        # 1. Namespace packages (lowest precedence).
+        for dir_path, _stem in all_keys:
+            cur = dir_path
+            while cur:
+                if (cur, "__init__") not in all_keys:
+                    cache[cur.replace("/", ".")] = RenpyImporter._ModuleInfo(cur + "/", True, True)
+                cur = cur.rpartition("/")[0]
+
+        # 2. Regular modules.
+        for key in all_keys:
+            dir_path, stem = key
+            if dir_path and stem == "__init__":
+                continue
+            mod_name = f"{dir_path.replace('/', '.')}.{stem}" if dir_path else stem
+            cache[mod_name] = make_module_info(key, False)
+
+        # 3. Real packages (highest precedence).
+        for key in all_keys:
+            dir_path, stem = key
+            if dir_path and stem == "__init__":
+                cache[dir_path.replace("/", ".")] = make_module_info(key, True)
+
+        self._finder_cache = cache
+        return cache
 
     def _get_module_info(self, fullname: str) -> _ModuleInfo | None:
         cache_entries = self._cache_entries()
@@ -234,6 +288,91 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
                 return rv
 
         return None
+
+    def _resolve_path(self, filename: str) -> str:
+        resolved = renpy.loader.transpath(filename)
+
+        if PREFER_LOADER:
+            resolved = None
+
+        if resolved is None:
+            resolved = "$game/" + filename
+
+        return resolved
+
+    def _get_source_disk_path(self, source_filename: str) -> str | None:
+        if renpy.config.force_archives or renpy.config.file_open_callback or renpy.config.search_prefixes != [""]:
+            return None
+
+        if renpy.config.renamed_files:
+            lower_name = unicodedata.normalize("NFC", source_filename.lower())
+            if lower_name in renpy.config.renamed_files:
+                return None
+
+        return renpy.loader.transpath(source_filename)
+
+    def _load_bytecode(
+        self,
+        fullname: str,
+        pyc_filename: str,
+        source_filename: str | None,
+        get_source_bytes: Callable[[], bytes],
+    ) -> types.CodeType | None:
+        def fail(reason: str, exc: BaseException | None = None) -> None:
+            if source_filename is None:
+                if exc is not None:
+                    raise ImportError(reason, name=fullname, path=pyc_filename) from exc
+                raise ImportError(reason, name=fullname, path=pyc_filename)
+
+        try:
+            with renpy.loader.load(pyc_filename, tl=False) as f:
+                pyc_data = f.read()
+        except OSError as e:
+            return fail(f"could not read bytecode for {fullname!r}", e)
+
+        if len(pyc_data) < 16:
+            return fail(f"truncated bytecode in {fullname!r}")
+
+        if pyc_data[:4] != importlib.util.MAGIC_NUMBER:
+            return fail(f"bad magic number in {fullname!r}: {pyc_data[:4]!r}")
+
+        flags = struct.unpack("<I", pyc_data[4:8])[0]
+        if (flags & ~0b11) != 0 or (flags & 0b11) == 0b10:
+            return fail(f"invalid bytecode flags in {fullname!r}: {flags:#x}")
+
+        if source_filename is not None:
+            if flags & 1:
+                mode = _get_check_hash_based_pycs()
+                check_source = (mode == "always") or (mode == "default" and bool(flags & 2))
+                if check_source:
+                    source_bytes = get_source_bytes()
+                    if pyc_data[8:16] != importlib.util.source_hash(source_bytes):
+                        return None
+                else:
+                    if source_path := self._get_source_disk_path(source_filename):
+                        renpy.loader.add_auto(source_path)
+            else:
+                source_path = self._get_source_disk_path(source_filename)
+                if source_path is None:
+                    return None
+                try:
+                    st = os.stat(source_path)
+                except OSError:
+                    return None
+                pyc_mtime, pyc_size = struct.unpack("<II", pyc_data[8:16])
+                if (int(st.st_mtime) & 0xFFFFFFFF) != pyc_mtime or (st.st_size & 0xFFFFFFFF) != pyc_size:
+                    return None
+                renpy.loader.add_auto(source_path)
+
+        try:
+            code = marshal.loads(pyc_data[16:])
+        except (EOFError, ValueError, TypeError) as e:
+            return fail(f"invalid bytecode in {fullname!r}", e)
+
+        if not isinstance(code, types.CodeType):
+            return fail(f"bytecode in {fullname!r} is not a code object")
+
+        return code
 
     # MetaPathFinder interface
     def invalidate_caches(self):
@@ -249,13 +388,7 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
 
             spec.has_location = True
 
-            filename = renpy.loader.transpath(module_info.filename)
-
-            if PREFER_LOADER:
-                filename = None
-
-            if filename is None:
-                filename = "$game/" + module_info.filename
+            filename = self._resolve_path(module_info.filename)
 
             if module_info.is_namespace:
                 spec.submodule_search_locations = [filename]
@@ -265,19 +398,18 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
 
             if not module_info.is_namespace:
                 spec.origin = filename
-                spec.cached = filename + "c"
+                if module_info.bytecode_filenames:
+                    spec.cached = self._resolve_path(module_info.bytecode_filenames[0])
+                elif module_info.source_filename is not None:
+                    spec.cached = filename + "c"
+                else:
+                    spec.cached = filename
 
             return spec
 
     def get_resource_reader(self, fullname: str) -> RenpyResourceReader | None:
         if module_info := self._get_module_info(fullname):
-            filename = renpy.loader.transpath(module_info.filename)
-
-            if PREFER_LOADER:
-                filename = None
-
-            if filename is None:
-                filename = "$game/" + module_info.filename
+            filename = self._resolve_path(module_info.filename)
 
             if module_info.is_namespace:
                 return RenpyResourceReader(filename)
@@ -298,10 +430,10 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         if module_info is None:
             raise ImportError
 
-        if module_info.is_namespace:
+        if module_info.is_namespace or module_info.source_filename is None:
             return None
 
-        with renpy.loader.load(module_info.filename, tl=False) as f:
+        with renpy.loader.load(module_info.source_filename, tl=False) as f:
             bindata = f.read()
 
         return importlib.util.decode_source(bindata)
@@ -314,12 +446,25 @@ class RenpyImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         if module_info.is_namespace:
             return compile("", module_info.filename, "exec", dont_inherit=True)
 
-        # TODO: add bytecode handling?
+        source_bytes: bytes | None = None
 
-        with renpy.loader.load(module_info.filename, tl=False) as f:
-            source = f.read()
+        def get_source_bytes() -> bytes:
+            nonlocal source_bytes
+            if source_bytes is None:
+                assert module_info.source_filename is not None
+                with renpy.loader.load(module_info.source_filename, tl=False) as f:
+                    source_bytes = f.read()
+            return source_bytes
 
-        return self.source_to_code(source, module_info.filename)
+        for pyc_filename in module_info.bytecode_filenames:
+            code = self._load_bytecode(fullname, pyc_filename, module_info.source_filename, get_source_bytes)
+            if code is not None:
+                return code
+
+        if module_info.source_filename is None:
+            raise ImportError(f"cannot load bytecode for {fullname!r}", name=fullname)
+
+        return self.source_to_code(get_source_bytes(), module_info.source_filename)
 
     def get_data(self, path: str):
         path = path.replace("\\", "/")

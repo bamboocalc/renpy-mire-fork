@@ -482,6 +482,7 @@ def import_all():
     import renpy.revertable
     import renpy.rollback
     import renpy.python
+    import renpy.minify
     import renpy.script
     import renpy.statements
     import renpy.util
@@ -811,6 +812,7 @@ if typing.TYPE_CHECKING:
     from . import log as log
     from . import main as main
     from . import memory as memory
+    from . import minify as minify
     from . import minstore as minstore
     from . import object as object
     from . import parameter as parameter

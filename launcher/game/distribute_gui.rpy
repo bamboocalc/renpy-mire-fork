@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -247,6 +247,7 @@ screen build_distributions:
 
                         textbutton _("Add from clauses to calls") action DataToggle("add_from") style "l_checkbox"
                         textbutton _("Force Recompile") action DataToggle("force_recompile") style "l_checkbox"
+                        textbutton _("Minify Market Build") action DataToggle("minify_market") style "l_checkbox"
 
 
     textbutton _("Return") action Jump("front_page") style "l_left_button"

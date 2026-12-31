@@ -143,6 +143,15 @@ class ArgumentParser(argparse.ArgumentParser):
             help="Prevents the compile command from deleting orphan rpyc files.",
         )
 
+        self.add_argument(
+            "--minify-output",
+            dest="minify_output",
+            action="store",
+            default=None,
+            metavar="DIRECTORY",
+            help="Compiles game scripts into minified slot-2-only .rpyc files and caches in DIRECTORY without modifying game/.",
+        )
+
         self.add_argument("--lint", action="store_true", dest="lint", help=argparse.SUPPRESS)
 
         self.add_argument("--errors-in-editor", action="store_true", help="Causes errors to open in a text editor.")
@@ -203,6 +212,10 @@ class ArgumentParser(argparse.ArgumentParser):
 
         if renpy.session.get("compile", False):
             args.compile = True
+
+        if args.minify_output:
+            args.compile = True
+            args.keep_orphan_rpyc = True
 
         return args, rest
 

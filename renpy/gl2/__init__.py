@@ -26,5 +26,8 @@ if typing.TYPE_CHECKING:
     from . import gltf as gltf
     from . import gltfscene as gltfscene
     from . import live2d as live2d
+    from . import live2dblend as live2dblend
     from . import live2dmodel as live2dmodel
     from . import live2dmotion as live2dmotion
+    from . import live2dphysics as live2dphysics
+    from . import live2dpose as live2dpose
