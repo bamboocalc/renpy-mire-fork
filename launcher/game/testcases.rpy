@@ -58,6 +58,7 @@ init python:
         import zipfile
 
         from renpy.ecsign import VerifyingKey
+        import renpy.mldsakey as mldsakey
         from renpy.update.common import FileList
         from renpy.update.update import Update
 
@@ -65,6 +66,11 @@ init python:
         index = (dest / "updates.json").read_bytes()
         key = VerifyingKey.from_pem((dest / "public_key.pem").read_bytes())
         key.verify((dest / "updates.ecdsa").read_bytes(), index)
+        mldsa_key = mldsakey.VerifyingKey.from_pem((dest / "public_key_mldsa.pem").read_bytes())
+
+        if not mldsa_key.verify((dest / "updates.mldsa").read_bytes(), index):
+            raise Exception("updates.mldsa does not verify with public_key_mldsa.pem.")
+
         packages = json.loads(index)
 
         class LocalUpdate(Update):
@@ -163,7 +169,7 @@ init python:
                 return False
 
         dest = Path(project.current.parent_path) / project.current.dump["build"]["destination"]
-        before = { fn : (dest / fn).read_bytes() for fn in ("updates.json", "updates.ecdsa") }
+        before = { fn : (dest / fn).read_bytes() for fn in ("updates.json", "updates.ecdsa", "updates.mldsa") }
 
         with tempfile.TemporaryDirectory(prefix="renpy-test-") as tempdir:
             distribute.Distributor(project.current,
@@ -479,7 +485,6 @@ testsuite default:
             from pathlib import Path
             options = Path(persistent.temp_projects_directory) / "Test Project" / "game" / "test_updates.rpy"
             options.write_text("define build.include_update = True\n", encoding="utf-8")
-            (options.parent.parent / "update_mldsa.pem").write_text("test key", encoding="utf-8")
 
         click "Build Distributions"
         click "Build Updates"

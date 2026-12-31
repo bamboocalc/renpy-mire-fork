@@ -1,4 +1,4 @@
-﻿# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -366,6 +366,9 @@ init -1100 python in _sync:
         import datetime
         import os
 
+        # The name and contents of the persistent file.
+        persistent = None
+
         with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
 
             if renpy.config.save_directory:
@@ -397,7 +400,15 @@ init -1100 python in _sync:
 
                 data = zf.read(fn)
 
-                fn = config.savedir + "/sync/" + fn
+                name = fn
+                fn = config.savedir + "/sync/" + name
+
+                # The persistent data is merged below, and then saved in each save location. It isn't written here, as
+                # the scan thread could find it first, or ignore it for being older than the game's own.
+                if name == "persistent":
+                    persistent = (fn, data)
+                    continue
+
                 nfn = fn + ".new"
 
                 if os.path.exists(nfn):
@@ -415,6 +426,13 @@ init -1100 python in _sync:
 
         renpy.loadsave.location.scan()
         renpy.savelocation.syncfs()
+
+        # This can ask the player about the persistent data, and can restart Ren'Py. It's called even if the sync has no
+        # persistent data, as a scan may have found some from another device since the game started.
+        language = renpy.store._preferences.language
+
+        if renpy.persistent.ask_untrusted(synced=persistent) and renpy.store._preferences.language != language:
+            renpy.store._init_language()
 
         return True
 

@@ -76,6 +76,36 @@ A transform can choose which properties it inherits from the transform it replac
 ``inherit zoom, matrixcolor`` keeps the old zoom and color while every other property starts at its default, and
 ``inherit None`` inherits nothing.
 
+Security
+--------
+
+Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
+quantum computers.
+
+New save files and persistent data are signed with ML-DSA-65. By default, these files are also signed with ECDSA, so
+that earlier versions of Ren'Py can load them, and the first time a game runs on a device, ML-DSA signatures are added
+to the existing save files that have a trusted signature, and the persistent data is signed again. Setting
+:var:`config.save_token_ecdsa` to False turns off both, and the player is then asked before loading a save file or
+persistent data that only has an ECDSA signature.
+
+Newly created games set :var:`config.save_token_ecdsa` to False by default, as they will use ML-DSA-65 signatures from
+initial creation.
+
+When persistent data comes from another device, Ren'Py asks the player if it should be loaded, as it does for save files,
+when the game starts and after a Ren'Py Sync download. The prompt uses the new ``gui.UNKNOWN_PERSISTENT`` message. See
+:ref:`persistent-backup`.
+
+Updates built for games are also signed with ML-DSA-65, using a new ``update_mldsa.pem`` file that the launcher creates
+in the project's base directory the first time it builds updates, and that must be backed up with ``update.pem``. Upload
+the new ``updates.mldsa`` file with the other update files. Once a game has an ML-DSA public key
+(``update/key_mldsa.pem``, or ``public_key_mldsa.pem`` in a downloader game), it only installs updates with a valid
+``updates.mldsa``; games without one keep checking ``updates.ecdsa``. The updater uses the first place that has a key,
+so an upgraded downloader whose installed game still has only ``update/key.pem`` keeps using ECDSA until that game is
+updated. See :ref:`incompatible-8.6.3`.
+
+The launcher requires ML-DSA-65 signatures on the installer scripts it downloads to add extensions, such as Visual
+Studio Code support.
+
 Other Changes
 -------------
 

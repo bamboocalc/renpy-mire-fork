@@ -77,7 +77,7 @@ def location():
 def game_persistent():
     """Stands in for renpy.game.persistent, with no fields changed since the last save."""
 
-    return SimpleNamespace(_changed={}, value=1)
+    return SimpleNamespace(_changed={}, _preferences=renpy.game.preferences, value=1)
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +91,7 @@ def persistent_state(mocker, location, game_persistent):
     mocker.patch.object(renpy.loadsave, "location", location)
     mocker.patch.object(renpy.game, "persistent", game_persistent)
     mocker.patch.object(renpy.config, "save_persistent", True)
-    mocker.patch.object(persistent, "backup", {"value": 0})
+    mocker.patch.object(persistent, "backup", {"_preferences": renpy.game.preferences, "value": 0})
     mocker.patch.object(persistent, "persistent_mtime", 0)
     mocker.patch.object(persistent, "pending_save", False)
 
@@ -149,7 +149,8 @@ def test_sync_entry_points_and_restart(mocker, location, game_persistent, encodi
     long ago, so the merge keeps it. restart_interaction is patched because there is no interface to restart.
     """
 
-    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    other = SimpleNamespace(_changed={"extra": 1.0}, _preferences=renpy.game.preferences, extra=3)
+    location.data = [(5, other)]
     restart = mocker.patch.object(renpy.exports, "restart_interaction")
 
     assert persistent.check_update() is None
@@ -165,14 +166,14 @@ def test_sync_entry_points_and_restart(mocker, location, game_persistent, encodi
     assert location.background_modes == [False] * 3
 
 
-@pytest.mark.parametrize("init_phase", [True, False])
-def test_merged_preferences_survive_restart(mocker, tmp_path, init_phase):
+@pytest.mark.parametrize("starting", [True, False])
+def test_merged_preferences_survive_restart(mocker, tmp_path, starting):
     """
     A newer file must update the preferences held by the store. Later changes to that object must reach disk.
     Only startup can switch translations, and an older game may lack one of the current game's mixers.
     """
 
-    mocker.patch.object(renpy.game, "contexts", [SimpleNamespace(init_phase=init_phase)])
+    mocker.patch.object(persistent, "starting", starting)
     mocker.patch.object(renpy.config, "savedir", str(tmp_path))
     mocker.patch.object(renpy.savetoken, "should_upgrade", True)
 
@@ -197,8 +198,8 @@ def test_merged_preferences_survive_restart(mocker, tmp_path, init_phase):
     persistent.update()
 
     assert prefs.text_cps == 88
-    assert prefs.language == (None if init_phase else "french")
-    assert prefs.resource_path_translations == ({} if init_phase else {"title.png": "titre.png"})
+    assert prefs.language == (None if starting else "french")
+    assert prefs.resource_path_translations == ({} if starting else {"title.png": "titre.png"})
     assert prefs.volumes["ambience"] == 0.5
     assert prefs.mute["ambience"] is True
 
@@ -214,7 +215,8 @@ def test_background_check_skips_busy_disk(mocker, location, game_persistent, enc
     check_update always waits for the lock.
     """
 
-    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    other = SimpleNamespace(_changed={"extra": 1.0}, _preferences=renpy.game.preferences, extra=3)
+    location.data = [(5, other)]
     location.busy = True
     persistent.pending_save = True
     restart = mocker.patch.object(renpy.exports, "restart_interaction")
@@ -245,7 +247,8 @@ def test_background_update_skips_busy_disk(location, game_persistent, encoding):
     location, and leaves pending_save set so the next interaction retries.
     """
 
-    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    other = SimpleNamespace(_changed={"extra": 1.0}, _preferences=renpy.game.preferences, extra=3)
+    location.data = [(5, other)]
     location.busy = True
     persistent.pending_save = True
 
@@ -294,7 +297,8 @@ def test_failed_background_save_restores_pending_save(mocker, location, encoding
 
 def test_check_update_skips_restart_when_update_hits_busy_disk(mocker, location, game_persistent, encoding):
     """If disk_lock becomes busy during update_task's yield, check_update_task must not restart interaction."""
-    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    other = SimpleNamespace(_changed={"extra": 1.0}, _preferences=renpy.game.preferences, extra=3)
+    location.data = [(5, other)]
     restart = mocker.patch.object(renpy.exports, "restart_interaction")
     orig_load = location.load_persistent
 

@@ -1,4 +1,4 @@
-﻿## This file contains options that can be changed to customize your
+## This file contains options that can be changed to customize your
 ## game.
 ##
 ## Lines beginning with two '#' marks are comments, and you shouldn't
@@ -147,6 +147,11 @@ default preferences.afm_time = 15
 ## literal string, not an expression.
 
 define config.save_directory = "gui-7"
+
+
+## Disable migration from an older, less secure save integrity system.
+
+define config.save_token_ecdsa = False
 
 
 ## Icon ########################################################################

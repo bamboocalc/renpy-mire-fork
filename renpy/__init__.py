@@ -249,6 +249,9 @@ name_blacklist = {
     "renpy.loadsave._pending_saves",
     "renpy.savetoken._loaded_signers",
     "renpy.savetoken._loaded_verifiers",
+    "renpy.savetoken._loaded_mldsa_signers",
+    "renpy.savetoken._loaded_mldsa_verifiers",
+    "renpy.savetoken.keys_lock",
     "renpy.python.store_dicts",
     "renpy.python.store_modules",
     "renpy.python.compile_cache",
@@ -469,6 +472,8 @@ def import_all():
     import renpy.easy
     import renpy.ecsign
     import renpy.encryption
+    import renpy.mldsa
+    import renpy.mldsakey
     import renpy.execution
     import renpy.lexer
     import renpy.loadsave
@@ -627,6 +632,7 @@ def import_all():
 
     import renpy.update
     import renpy.update.deferred
+    import renpy.update.signature
 
     try:
         import renpy.tfd
@@ -814,6 +820,8 @@ if typing.TYPE_CHECKING:
     from . import memory as memory
     from . import minify as minify
     from . import minstore as minstore
+    from . import mldsa as mldsa
+    from . import mldsakey as mldsakey
     from . import object as object
     from . import parameter as parameter
     from . import parser as parser
