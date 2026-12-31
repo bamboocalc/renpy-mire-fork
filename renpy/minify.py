@@ -415,6 +415,28 @@ def compile_minified_python_file(
                 pass
 
 
+def _is_eval_expr(source: str) -> bool:
+    """
+    Returns True if ``source`` parses as a single Python expression.
+    """
+
+    work = source.strip()
+    if not work:
+        return False
+
+    try:
+        ast.parse(work, mode="eval")
+        return True
+    except SyntaxError:
+        if "\n" in work:
+            try:
+                ast.parse(f"({work})", mode="eval")
+                return True
+            except SyntaxError:
+                return False
+        return False
+
+
 def minify_ast(
     stmts: list[Any],
     expressions: list[tuple[Any, str]] | None = None,
@@ -442,8 +464,12 @@ def minify_ast(
             return cached
 
         raw = str(obj)
-        mode: Literal["eval", "exec"] = "exec" if context_map.get(obj_id) == "exec" else "eval"
-        minified = minify_python(raw, mode=mode, strip_docstrings=(mode != "eval"))
+        # lexer.rest() tags rest-of-line expressions (SLDefault, Return) as "exec";
+        # never strip string literals as docstrings on PyExpr values.
+        if context_map.get(obj_id) == "exec" and not _is_eval_expr(raw):
+            minified = minify_python(raw, mode="exec", strip_docstrings=False)
+        else:
+            minified = minify_python(raw, mode="eval", strip_docstrings=False)
 
         if minified != raw:
             rv = renpy.astsupport.PyExpr(

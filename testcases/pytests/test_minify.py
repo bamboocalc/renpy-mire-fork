@@ -777,3 +777,66 @@ def test_distribute_market_minify_cli(tmp_path):
         assert script.read_rpyc_data(f, 1) is None
         f.seek(0)
         assert script.read_rpyc_data(f, 2) is not None
+
+
+def test_minify_ast_preserves_rest_string_literals(tmp_path, mocker):
+    """Rest-of-line expressions tagged as exec by lexer.rest() keep string literals and avoid trailing newlines."""
+    rpy_text = (
+        "screen s():\n"
+        '    default shield = "closed"\n'
+        "    default mode = None\n"
+        '    default label = "hello  world"  # comment\n'
+        "\n"
+        "label l:\n"
+        '    return "done"  # comment\n'
+    )
+    rpy_path = tmp_path / "rest_expr.rpy"
+    rpy_path.write_text(rpy_text, encoding="utf-8")
+
+    script = _make_script()
+    mocker.patch.object(renpy.game, "script", script)
+    mocker.patch.object(renpy.parser, "parse_errors", [])
+    slparser = renpy.sl2.slparser
+    mocker.patch.dict(
+        slparser.statements["screen"].children,
+        {"default": slparser.statements["default"]},
+    )
+
+    renpy.parser.parsed_expressions = []
+    stmts = renpy.parser.parse(str(rpy_path), rpy_text)
+    expressions = renpy.parser.parsed_expressions
+    renpy.parser.parsed_expressions = []
+
+    assert stmts is not None, renpy.parser.parse_errors
+    script.assign_names(stmts, "rest_expr.rpy")
+    script.static_transforms(stmts)
+    minify_ast(stmts, expressions)
+
+    defaults: dict[str, str] = {}
+    returns: list[str] = []
+
+    def walk(obj):
+        if isinstance(obj, renpy.sl2.slast.SLDefault):
+            defaults[obj.variable] = str(obj.expression)
+        elif isinstance(obj, renpy.ast.Return) and obj.expression is not None:
+            returns.append(str(obj.expression))
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+        elif isinstance(obj, (renpy.ast.Init, renpy.ast.Label)):
+            walk(obj.block)
+        elif isinstance(obj, renpy.ast.Screen):
+            walk(obj.screen)
+        elif isinstance(obj, renpy.sl2.slast.SLScreen):
+            walk(obj.children)
+
+    walk(stmts)
+
+    assert defaults == {
+        "shield": '"closed"',
+        "mode": "None",
+        "label": '"hello  world"',
+    }
+    assert returns == ['"done"']
+    for expr in [*defaults.values(), *returns]:
+        compile(expr, "<test>", "eval")
